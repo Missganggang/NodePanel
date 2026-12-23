@@ -1,0 +1,72 @@
+[package]
+name = "nodepanel"
+version = "0.1.0"
+rust-version = "1.89"
+description = "Business control panel for VLESS + TCP + REALITY servers, built on Xray-core"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+axum = { version = "0.8.9", features = ["macros"] }
+axum-server = { version = "0.9.2", default-features = false, features = ["tls-rustls-no-provider"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+hex = "0.4.3"
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
+mime_guess = "2.0.5"
+prost = "0.14.6"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+rand = "0.10.5"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream", "http2", "rustls-no-provider"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+russh = { version = "0.66.2", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption"] }
+rust-embed = "8.14.0"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+sysinfo = "0.40.5"
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+tonic = { version = "0.14.11", default-features = false, features = ["codegen", "channel"] }
+tonic-prost = "0.14.11"
+totp-rs = "6.0.0"
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["compression-gzip", "limit", "set-header"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+webpki-roots = "1.0.12"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+x509-parser = "0.18.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+prost-build = "0.14.6"
+protox = "0.10.0"
+tonic-prost-build = "0.14.11"
+
+# Enough for readable backtraces, and much faster to link.
+[profile.dev]
+debug = "line-tables-only"
+
+# Password hashing is deliberately heavy and unusably slow without optimisation.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }

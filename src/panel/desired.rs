@@ -1,0 +1,191 @@
+//! Works out what each node should be running.
+
+use super::{
+    customers::{HAS_ACCESS, MAY_CONNECT},
+    settings::Settings,
+};
+use crate::{
+    shared::{BlockedIp, DesiredState, InboundSpec, RoutingSpec, UserSpec},
+    util::hash_token,
+};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, named_params};
+
+pub fn user_key(id: i64) -> String {
+    format!("u{id}")
+}
+
+pub fn inbound_tag(id: i64) -> String {
+    format!("in-{id}")
+}
+
+/// The number in keys like `u12` and `in-3`.
+pub fn parse_id(key: &str, prefix: &str) -> Option<i64> {
+    key.strip_prefix(prefix)?.parse().ok()
+}
+
+pub fn desired_state(
+    db: &Connection,
+    settings: &Settings,
+    refused: Vec<BlockedIp>,
+    node_id: i64,
+    now: i64,
+) -> Result<DesiredState> {
+    let (enabled, routing, log_connections) = db.query_row(
+        "SELECT enabled, block_private, block_bittorrent, custom_outbounds, custom_rules, log_connections
+         FROM nodes WHERE id = ?1",
+        [node_id],
+        |r| {
+            let list = |text: String| serde_json::from_str(&text).unwrap_or_default();
+            Ok((
+                r.get::<_, bool>(0)?,
+                RoutingSpec {
+                    block_private: r.get(1)?,
+                    block_bittorrent: r.get(2)?,
+                    blocked_ips: refused,
+                    custom_outbounds: list(r.get(3)?),
+                    custom_rules: list(r.get(4)?),
+                },
+                r.get(5)?,
+            ))
+        },
+    )?;
+    let mut inbounds = if enabled { inbounds(db, node_id)? } else { vec![] };
+    let mut users = db.prepare_cached(&format!(
+        "SELECT u.id, u.uuid FROM users u, inbounds i
+         WHERE i.id = :inbound AND {MAY_CONNECT} AND {HAS_ACCESS} ORDER BY u.id"
+    ))?;
+    for (id, spec) in &mut inbounds {
+        spec.users = users
+            .query_map(named_params! { ":inbound": *id, ":now": now }, |r| {
+                Ok(UserSpec { key: user_key(r.get(0)?), uuid: r.get(1)? })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(DesiredState {
+        xray_version: settings.xray_version.clone(),
+        inbounds: inbounds.into_iter().map(|(_, spec)| spec).collect(),
+        routing,
+        log_connections,
+    })
+}
+
+fn inbounds(db: &Connection, node_id: i64) -> Result<Vec<(i64, InboundSpec)>> {
+    let mut q = db.prepare_cached(
+        "SELECT id, listen, port, dest, server_names, private_key, short_ids, flow
+         FROM inbounds WHERE node_id = ?1 AND enabled = 1 ORDER BY id",
+    )?;
+    let rows = q.query_map([node_id], |r| {
+        let id: i64 = r.get(0)?;
+        let list = |text: String| serde_json::from_str(&text).unwrap_or_default();
+        Ok((
+            id,
+            InboundSpec {
+                tag: inbound_tag(id),
+                listen: r.get(1)?,
+                port: r.get(2)?,
+                dest: r.get(3)?,
+                server_names: list(r.get(4)?),
+                private_key: r.get(5)?,
+                short_ids: list(r.get(6)?),
+                flow: r.get(7)?,
+                users: vec![],
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Identifies a state by its content, so equal states never cause work on a node.
+pub fn revision(state: &DesiredState) -> Result<String> {
+    let json = serde_json::to_string(state).context("encoding a node's state")?;
+    Ok(hash_token(&json)[..32].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panel::{
+        customers::{self, CustomerInput, DAY},
+        db::in_memory,
+        devices::Devices,
+    };
+    use chrono::FixedOffset;
+    use std::collections::HashMap;
+
+    fn setup() -> Connection {
+        let db = in_memory();
+        db.execute_batch(
+            "INSERT INTO nodes (id, name, created_at) VALUES (1, 'A', 0), (2, 'B', 0);
+             INSERT INTO inbounds (id, node_id, port, dest, server_names, private_key, public_key, short_ids, created_at)
+             VALUES (1, 1, 443, 'www.apple.com:443', '[\"www.apple.com\"]', 'k', 'p', '[\"ab\"]', 0),
+                    (2, 2, 443, 'www.apple.com:443', '[\"www.apple.com\"]', 'k', 'p', '[\"ab\"]', 0);
+             INSERT INTO plans (id, name, all_inbounds, created_at) VALUES (1, 'only B', 0, 0);
+             INSERT INTO plan_inbounds VALUES (1, 2);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn add(db: &Connection, input: CustomerInput) -> i64 {
+        customers::create(db, &input, 1000, FixedOffset::east_opt(0).unwrap()).unwrap()
+    }
+
+    fn keys(db: &Connection, node: i64, now: i64) -> Vec<String> {
+        let state = desired_state(db, &Settings::default(), vec![], node, now).unwrap();
+        state.inbounds.iter().flat_map(|i| i.users.iter().map(|u| u.key.clone())).collect()
+    }
+
+    #[test]
+    fn only_customers_in_good_standing_are_on_a_node() {
+        let db = setup();
+        let named = |name: &str| CustomerInput { name: name.into(), ..Default::default() };
+        let good = add(&db, named("good"));
+        let ends = add(&db, CustomerInput { expires_at: Some(1000 + DAY), ..named("ends") });
+        let full = add(&db, CustomerInput { quota_bytes: 100, ..named("full") });
+        add(&db, CustomerInput { enabled: Some(false), ..named("off") });
+        let waiting = add(&db, CustomerInput { start_days: Some(30), ..named("waiting") });
+        let all = |ids: &[i64]| ids.iter().map(|i| user_key(*i)).collect::<Vec<_>>();
+
+        assert_eq!(keys(&db, 1, 1000), all(&[good, ends, full, waiting]));
+        db.execute("UPDATE users SET used_bytes = 100 WHERE id = ?1", [full]).unwrap();
+        assert_eq!(keys(&db, 1, 1000 + DAY), all(&[good, waiting]));
+        db.execute("UPDATE nodes SET enabled = 0 WHERE id = 1", []).unwrap();
+        assert!(keys(&db, 1, 1000).is_empty());
+    }
+
+    #[test]
+    fn access_follows_the_plan_even_when_the_plan_changes_later() {
+        let db = setup();
+        let base = |name: &str| CustomerInput { name: name.into(), ..Default::default() };
+        let on_plan = add(
+            &db,
+            CustomerInput { plan_id: Some(1), access: Some("plan".into()), ..base("plan") },
+        );
+        let custom = add(
+            &db,
+            CustomerInput { access: Some("custom".into()), inbound_ids: vec![1], ..base("custom") },
+        );
+        assert_eq!(keys(&db, 1, 0), [user_key(custom)]);
+        assert_eq!(keys(&db, 2, 0), [user_key(on_plan)]);
+        db.execute("INSERT INTO plan_inbounds VALUES (1, 1)", []).unwrap();
+        assert_eq!(keys(&db, 1, 0), [user_key(on_plan), user_key(custom)]);
+    }
+
+    #[test]
+    fn the_revision_changes_exactly_when_the_content_does() {
+        let db = setup();
+        let rev = |devices: &Devices| {
+            let state = desired_state(&db, &Settings::default(), devices.refusals(), 1, 0);
+            revision(&state.unwrap()).unwrap()
+        };
+        let mut devices = Devices::default();
+        let before = rev(&devices);
+        assert_eq!(before, rev(&devices));
+        devices.seen(7, 1, "203.0.113.1", 0);
+        devices.seen(7, 1, "203.0.113.2", 1);
+        assert_eq!(before, rev(&devices), "being online is not a change");
+        devices.enforce(&HashMap::from([(7, 1)]), 1);
+        assert_ne!(before, rev(&devices));
+    }
+}

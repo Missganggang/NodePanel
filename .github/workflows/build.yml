@@ -1,0 +1,99 @@
+# Tests every change. A version tag such as v0.2.0 also publishes the package as a release, which
+# is where the install command gets it from.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUST: 1.99.1
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST"
+      - name: Check scripts and code
+        run: |
+          shellcheck --severity=warning packaging/*.sh src/panel/install-node.sh
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Get Xray for the tests
+        run: |
+          version=$(sed -n 's/^pub const DEFAULT_VERSION: &str = "\(.*\)";/\1/p' src/xray/release.rs)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xray.zip" \
+            "https://github.com/XTLS/Xray-core/releases/download/v$version/Xray-linux-64.zip"
+          unzip -q "$RUNNER_TEMP/xray.zip" -d "$RUNNER_TEMP/xray"
+      - name: Test
+        run: XRAY_BIN="$RUNNER_TEMP/xray/xray" cargo test --locked
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Compare tag and version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install the build tools
+        run: |
+          npm install --global pnpm@12.16.1
+          rustup toolchain install "$RUST" --profile minimal \
+            --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          rustup default "$RUST"
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install cargo-zigbuild==0.25.0 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Build the package
+        run: sh packaging/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: |
+            release/nodepanel.tar.gz
+            release/install.sh
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [test, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<END
+          Install the panel on Server A, or update it:
+
+          \`\`\`sh
+          curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh
+          \`\`\`
+          END
+          gh release create "$GITHUB_REF_NAME" nodepanel.tar.gz install.sh --verify-tag \
+            --title "NodePanel ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes

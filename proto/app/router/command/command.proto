@@ -1,0 +1,25 @@
+// Trimmed from XTLS/Xray-core v26.12.22 (MPL-2.0, https://github.com/XTLS/Xray-core).
+// Only the messages and calls NodePanel uses are kept. Package names, message names and
+// field numbers must stay identical to upstream: they are the wire format.
+syntax = "proto3";
+package xray.app.router.command;
+import "common/serial/typed_message.proto";
+
+message AddRuleRequest {
+  xray.common.serial.TypedMessage config = 1;
+  bool shouldAppend = 2;
+}
+message AddRuleResponse {}
+message ListRuleRequest {}
+message ListRuleItem {
+  string tag = 1;
+  string ruleTag = 2;
+}
+message ListRuleResponse {
+  repeated ListRuleItem rules = 1;
+}
+
+service RoutingService {
+  rpc AddRule(AddRuleRequest) returns (AddRuleResponse) {}
+  rpc ListRule(ListRuleRequest) returns (ListRuleResponse) {}
+}

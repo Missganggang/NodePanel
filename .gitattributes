@@ -1,0 +1,3 @@
+# The scripts are built into the program and run on Linux, so they need Linux line endings
+# everywhere, also in a copy on Windows.
+* text=auto eol=lf

@@ -1,0 +1,12 @@
+// Trimmed from XTLS/Xray-core v26.12.22 (MPL-2.0, https://github.com/XTLS/Xray-core).
+// Only the messages and calls NodePanel uses are kept. Package names, message names and
+// field numbers must stay identical to upstream: they are the wire format.
+syntax = "proto3";
+package xray.common.protocol;
+import "common/serial/typed_message.proto";
+
+message User {
+  uint32 level = 1;
+  string email = 2;
+  xray.common.serial.TypedMessage account = 3;
+}
