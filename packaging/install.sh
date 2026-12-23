@@ -193,8 +193,10 @@ install_new() {
         command=$(as_panel panel add-node --dir "$data" "$node" --token)
         # shellcheck disable=SC2086 # three words: address, token, key
         set -- $command
-        curl -fsSk ${3:+--pinnedpubkey "sha256//$3"} "$1/install/$2" | sh ||
-            say "This server could not be added. Do it in the panel under Servers."
+        # This is between the panel and its own server, also where the internet needs a proxy.
+        unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+        { script=$(curl -fsSk ${3:+--pinnedpubkey "sha256//$3"} "$1/install/$2") && printf '%s\n' "$script" | sh; } ||
+            say "This server could not be added. In the panel under Servers, choose Install in its menu."
         # About 3x-ui there was a message already.
         [ -z "$other" ] || systemctl is-active --quiet x-ui || {
             say "Port 443, meant for customers, is already used by $other."
