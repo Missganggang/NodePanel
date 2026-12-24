@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { App, Button, Form, type FormInstance } from 'antd'
 import { type ReactNode, useRef } from 'react'
-import { api } from '../../api'
+import { type CountMode, api } from '../../api'
 import { CopyField, Panel, useAction } from '../../components/ui'
 import { t } from '../../i18n'
 
@@ -23,7 +23,9 @@ export interface PanelSettings {
   sub_show_usage: boolean
   currency: string
   utc_offset_minutes: number
+  count_mode: CountMode
   xray_version: string
+  update_agents: boolean
   telegram_token: string | null
   telegram_token_set: boolean
   telegram_bot: string | null

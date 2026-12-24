@@ -6,7 +6,9 @@ use crate::{
         App,
         customers::{self, CUSTOMER_COLUMNS, Customer, CustomerInput, Renewal, STATUS},
         error::{ApiResult, bad},
-        links,
+        exits::{self, Line},
+        inbounds::Kind,
+        links::{self, Link},
         live::lock,
         settings::Settings,
         subscription::size,
@@ -22,7 +24,7 @@ use axum::{
 };
 use chrono::DateTime;
 use rusqlite::{Connection, ToSql, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -30,6 +32,8 @@ pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/customers", get(list).post(create))
         .route("/customers/bulk", post(bulk))
+        .route("/customers/addresses", post(addresses))
+        .route("/customers/addresses.csv", post(addresses_csv))
         .route("/customers.csv", get(export))
         .route("/customers/{id}", get(detail).put(update).delete(remove))
         .route("/customers/{id}/renew", post(renew))
@@ -79,7 +83,9 @@ fn select(
     if !search.is_empty() {
         conditions.push(
             "(instr(lower(u.name), :search) OR instr(lower(u.contact), :search)
-              OR instr(lower(u.note), :search) OR u.uuid = :search OR u.sub_token = :search)",
+              OR instr(lower(u.note), :search) OR u.uuid = :search OR u.sub_token = :search
+              OR u.id IN (SELECT x.user_id FROM user_exits x JOIN exits e ON e.id = x.exit_id
+                WHERE instr(lower(e.name || ' ' || e.ip || ' ' || e.host), :search)))",
         );
         values.push((":search", &search));
     }
@@ -134,17 +140,18 @@ async fn list(
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
     let ids = online(&app);
-    let (total, items, groups) = app
+    let (total, items, mut exits, groups) = app
         .db
         .call(move |db| {
             let (total, items) = select(db, &filter, &ids, now())?;
+            let exits = exits::of_customers(db)?;
             let groups: Vec<String> = db
                 .prepare_cached(
                     "SELECT DISTINCT group_name FROM users WHERE group_name <> '' ORDER BY 1",
                 )?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            Ok((total, items, groups))
+            Ok((total, items, exits, groups))
         })
         .await?;
     let devices = lock(&app.live.devices);
@@ -154,6 +161,7 @@ async fn list(
             let mut value = serde_json::to_value(c).unwrap_or_default();
             value["devices"] = devices.active(c.id).len().into();
             value["refused"] = devices.refused(c.id).len().into();
+            value["exits"] = exits.remove(&c.id).unwrap_or_default().into();
             value
         })
         .collect();
@@ -166,7 +174,10 @@ async fn export(
 ) -> ApiResult<Response> {
     let filter = Filter { page: 1, size: 100_000, ..filter };
     let (ids, settings) = (online(&app), app.settings());
-    let (_, items) = app.db.call(move |db| select(db, &filter, &ids, now())).await?;
+    let (items, exits) = app
+        .db
+        .call(move |db| Ok((select(db, &filter, &ids, now())?.1, exits::of_customers(db)?)))
+        .await?;
     let date = |at: Option<i64>| {
         at.and_then(|at| DateTime::from_timestamp(at, 0))
             .map(|d| d.with_timezone(&settings.offset()).format("%Y-%m-%d %H:%M").to_string())
@@ -181,6 +192,7 @@ async fn export(
         "Quota",
         "Ends",
         "Last online",
+        "Exits",
         "Contact",
         "Note",
         "Subscription",
@@ -195,12 +207,68 @@ async fn export(
             if c.quota_bytes > 0 { size(c.quota_bytes) } else { String::new() },
             date(c.expires_at),
             date(c.online_at),
+            exits.get(&c.id).map(|e| e.join(", ")).unwrap_or_default(),
             c.contact.clone(),
             c.note.clone(),
             settings.sub_url(&c.sub_token),
         ]
     });
     Ok(csv("customers.csv", std::iter::once(head.map(String::from).to_vec()).chain(rows)))
+}
+
+#[derive(Deserialize)]
+struct Chosen {
+    ids: Vec<i64>,
+}
+
+/// Everything to hand to a customer.
+#[derive(Serialize)]
+struct Addresses {
+    id: i64,
+    name: String,
+    sub_url: String,
+    links: Vec<Link>,
+}
+
+async fn addresses_of(app: &App, Chosen { ids }: Chosen) -> ApiResult<Vec<Addresses>> {
+    let settings = app.settings();
+    let one = move |db: &Connection, id: i64| -> ApiResult<Addresses> {
+        let customer = customers::get(db, id, now())?;
+        Ok(Addresses {
+            id,
+            name: customer.name,
+            sub_url: settings.sub_url(&customer.sub_token),
+            links: links::for_customer(db, &settings, id)?,
+        })
+    };
+    let all = app
+        .db
+        .call(move |db| Ok(ids.into_iter().map(|id| one(db, id)).collect::<ApiResult<_>>()?))
+        .await?;
+    Ok(all)
+}
+
+async fn addresses(
+    axum::extract::State(app): Shared,
+    Json(chosen): Json<Chosen>,
+) -> ApiResult<Json<Vec<Addresses>>> {
+    Ok(Json(addresses_of(&app, chosen).await?))
+}
+
+async fn addresses_csv(
+    axum::extract::State(app): Shared,
+    Json(chosen): Json<Chosen>,
+) -> ApiResult<Response> {
+    let rows = addresses_of(&app, chosen).await?.into_iter().map(|c| {
+        let of = |kind| {
+            let urls: Vec<&str> =
+                c.links.iter().filter(|l| l.protocol == kind).map(|l| l.url.as_str()).collect();
+            urls.join("\n")
+        };
+        vec![c.name.clone(), of(Kind::Vless), of(Kind::Hysteria2), c.sub_url.clone()]
+    });
+    let head = ["Name", "VLESS", "Hysteria2", "Subscription"].map(String::from).to_vec();
+    Ok(csv("addresses.csv", std::iter::once(head).chain(rows)))
 }
 
 async fn detail(axum::extract::State(app): Shared, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
@@ -263,6 +331,7 @@ fn everything(db: &Connection, settings: &Settings, id: i64, now: i64) -> Result
     let mut value = serde_json::to_value(&customer)?;
     value["sub_url"] = settings.sub_url(&customer.sub_token).into();
     value["inbound_ids"] = customers::inbound_ids(db, id)?.into();
+    value["lines"] = serde_json::to_value(exits::lines(db, id)?)?;
     value["links"] = serde_json::to_value(links::for_customer(db, settings, id)?)?;
     value["usage"] = usage.into();
     value["addresses"] = addresses.into();
@@ -277,6 +346,9 @@ struct NewCustomers {
     /// More than one creates `name-1`, `name-2` and so on.
     #[serde(default = "one")]
     count: usize,
+    /// One customer for each of these instead, with an exit of their own.
+    #[serde(default)]
+    each: Vec<OwnExit>,
     /// Take quota, duration and limits from the chosen plan.
     #[serde(default)]
     use_plan: bool,
@@ -289,13 +361,21 @@ fn one() -> usize {
     1
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnExit {
+    name: String,
+    exit_id: i64,
+}
+
 async fn create(
     axum::extract::State(app): Shared,
     axum::Extension(who): Who,
     Json(new): Json<NewCustomers>,
 ) -> ApiResult<Json<Value>> {
-    if !(1..=500).contains(&new.count) {
-        return Err(bad("value_invalid", "Create between 1 and 500 customers at a time"));
+    let count = if new.each.is_empty() { new.count } else { new.each.len() };
+    if !(1..=10_000).contains(&count) {
+        return Err(bad("value_invalid", "Create between 1 and 10000 customers at a time"));
     }
     let offset = app.settings().offset();
     let (ids, name) = app
@@ -312,11 +392,15 @@ async fn create(
                 }
                 plan_name = plan.name;
             }
-            let base = input.name.trim().to_string();
+            let mut base = input.name.trim().to_string();
             let mut ids = vec![];
-            for i in 1..=new.count {
-                if new.count > 1 {
-                    input.name = format!("{base}-{i}");
+            for i in 0..count {
+                if let Some(own) = new.each.get(i) {
+                    input.name = own.name.clone();
+                    input.lines = Some(vec![Line { slot: None, exit_id: Some(own.exit_id) }]);
+                    base = new.each[0].name.trim().to_string();
+                } else if count > 1 {
+                    input.name = format!("{base}-{}", i + 1);
                 }
                 let id = customers::create(&tx, &input, at, offset)
                     .map_err(|e| bad(e.code, format!("{}: {}", input.name, e.message)))?;
@@ -406,7 +490,7 @@ async fn rotate(
         .call(move |db| {
             let name = customers::get(db, id, now())?.name;
             if what.uuid {
-                let uuid = uuid::Uuid::new_v4().to_string();
+                let uuid = exits::new_uuid().to_string();
                 db.execute("UPDATE users SET uuid = ?2 WHERE id = ?1", params![id, uuid])?;
             }
             if what.subscription {

@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 /// Seconds between agent reports.
 pub const REPORT_INTERVAL_SECS: u64 = 10;
@@ -13,45 +14,72 @@ pub const REPORT_INTERVAL_SECS: u64 = 10;
 pub const WATCH_HOLD_SECS: u64 = 25;
 /// Error code for a server that was deleted while it was out of reach.
 pub const NODE_REMOVED: &str = "node_removed";
+/// What an agent of this version understands, told with every request for news.
+///
+/// The first agents told nothing. They know VLESS listeners only, and would send customers who
+/// have an exit out under the server's own address, so they must not get to see either.
+pub const AGENT_LEVEL: u32 = 2;
 
 /// Everything a node should be running.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DesiredState {
     pub xray_version: String,
     pub inbounds: Vec<InboundSpec>,
+    #[serde(default)]
+    pub exits: Vec<ExitSpec>,
+    /// Which links leave through which exit. Customers without an entry leave from the node itself.
+    #[serde(default)]
+    pub lines: Vec<LineSpec>,
     pub routing: RoutingSpec,
     /// Whether Xray writes down which customer connects where.
     #[serde(default)]
     pub log_connections: bool,
 }
 
-/// One VLESS + TCP + REALITY listener.
+/// One listener.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InboundSpec {
     pub tag: String,
     /// Empty means every address.
     pub listen: String,
     pub port: u16,
-    /// REALITY destination as `host:port`.
-    pub dest: String,
-    pub server_names: Vec<String>,
-    pub private_key: String,
-    pub short_ids: Vec<String>,
-    pub flow: String,
     pub users: Vec<UserSpec>,
+    #[serde(flatten)]
+    pub protocol: Protocol,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Protocol {
+    /// VLESS + TCP + REALITY.
+    Vless {
+        /// REALITY destination as `host:port`.
+        dest: String,
+        server_names: Vec<String>,
+        private_key: String,
+        short_ids: Vec<String>,
+        flow: String,
+    },
+    /// Hysteria2, over UDP.
+    Hysteria {
+        /// The site the server passes itself off as. The certificate carries its name.
+        server_name: String,
+        certificate: String,
+        certificate_key: String,
+        /// Password that makes packets look like noise; empty means they look like HTTP/3.
+        obfs: String,
+    },
 }
 
 impl InboundSpec {
     /// True when two specs differ only in their user list, so users can be changed in place.
     pub fn same_listener(&self, other: &Self) -> bool {
-        self.tag == other.tag
-            && self.listen == other.listen
-            && self.port == other.port
-            && self.dest == other.dest
-            && self.server_names == other.server_names
-            && self.private_key == other.private_key
-            && self.short_ids == other.short_ids
-            && self.flow == other.flow
+        (&self.tag, &self.listen, self.port) == (&other.tag, &other.listen, other.port)
+            && self.protocol == other.protocol
+    }
+
+    pub fn is_udp(&self) -> bool {
+        matches!(self.protocol, Protocol::Hysteria { .. })
     }
 }
 
@@ -61,6 +89,61 @@ impl InboundSpec {
 pub struct UserSpec {
     pub key: String,
     pub uuid: String,
+}
+
+/// A SOCKS5 server that customers leave through, so that sites see its address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitSpec {
+    pub id: i64,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    /// Whether it forwards UDP. If not, names are looked up through it over TCP, and all other UDP
+    /// is refused: sent from the node itself, it would give away the node's address.
+    #[serde(default)]
+    pub udp: bool,
+}
+
+/// Where the connections of one link leave.
+///
+/// The links of a customer differ in the third group of the id. Xray does not look at it to
+/// recognise the customer, but hands it to the routing rules as a number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineSpec {
+    /// The customer, as in [`UserSpec`].
+    pub key: String,
+    /// One of [`EXTRA_ROUTES`], or anything else for the customer's first link, which keeps the
+    /// id it always had.
+    pub route: u16,
+    pub way: Way,
+}
+
+/// The numbers of a customer's further links.
+pub const EXTRA_ROUTES: std::ops::RangeInclusive<u16> = 0x4000..=0x40FF;
+
+/// The number in an id.
+pub fn route_of(id: Uuid) -> u16 {
+    let bytes = id.as_bytes();
+    u16::from_be_bytes([bytes[6], bytes[7]])
+}
+
+/// The id of the same customer with another number in it.
+pub fn with_route(id: Uuid, route: u16) -> Uuid {
+    let mut bytes = id.into_bytes();
+    bytes[6..8].copy_from_slice(&route.to_be_bytes());
+    Uuid::from_bytes(bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    /// Through the exit with this number.
+    Exit(i64),
+    /// From the node itself.
+    Node,
+    /// The exit is switched off. Nothing leaves at all.
+    Closed,
 }
 
 /// Splits a line of Xray's connection log into the part before the customer and the customer's key.
@@ -77,6 +160,10 @@ pub struct RoutingSpec {
     /// Extra Xray outbounds and rules, exactly as written in Xray's own JSON format.
     pub custom_outbounds: Vec<Value>,
     pub custom_rules: Vec<Value>,
+    /// Customers who are not served over Hysteria2 any more while their apps are still signed in.
+    /// The agent keeps this list for itself.
+    #[serde(skip)]
+    pub shut_out: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -88,6 +175,10 @@ pub struct BlockedIp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollRequest {
     pub token: String,
+    /// Hash of the secret this machine had until now. It tells a machine that joins once more from
+    /// one that takes the place of another.
+    #[serde(default)]
+    pub before: Option<String>,
     pub hostname: String,
     pub os: String,
     pub arch: String,
@@ -129,6 +220,9 @@ pub struct TrafficBatch {
     pub id: String,
     pub users: Vec<Traffic>,
     pub inbounds: Vec<Traffic>,
+    /// By the exit's number.
+    #[serde(default)]
+    pub exits: Vec<Traffic>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -213,6 +307,10 @@ pub struct PanelAddress {
     /// TLS, and its own, which it can always go back to.
     #[serde(default)]
     pub pins: Vec<String>,
+    /// Where everybody else finds the panel, for an agent beside it: one day the panel may move to
+    /// another machine, and the agent stays behind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_outside: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,12 +337,41 @@ pub enum Action {
     TestRouting {
         routing: RoutingSpec,
     },
+    /// Logs in to these SOCKS5 servers. A complete check also finds out which address sites see.
+    /// Not for the first agents, see [`AGENT_LEVEL`].
+    CheckExits {
+        exits: Vec<ExitSpec>,
+        complete: bool,
+    },
     /// Replaces the agent binary with the panel's and restarts it.
     UpgradeAgent {
         sha256: String,
     },
     /// The server was removed from the panel: stop serving customers and forget the panel.
     Leave,
+}
+
+/// What a node found out about an exit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExitCheck {
+    pub id: i64,
+    /// Why it does not work.
+    pub error: Option<String>,
+    /// How long the SOCKS5 server takes to open a connection.
+    pub latency_ms: u64,
+    /// Only a complete check tells the rest.
+    pub seen: Option<ExitSeen>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExitSeen {
+    /// The address sites see.
+    pub ip: String,
+    /// Its country, as two letters.
+    pub country: String,
+    pub udp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,5 +406,31 @@ mod tests {
         .unwrap();
         assert_eq!(report.agent.version, "9.9.9");
         assert_eq!(report.xray.state, XrayState::Stopped);
+    }
+
+    /// An updated agent starts with the state the one before it saved.
+    #[test]
+    fn the_state_saved_by_the_first_agents_is_understood() {
+        let state: DesiredState = serde_json::from_value(json!({
+            "xray_version": "26.12.22",
+            "inbounds": [{
+                "tag": "in-1", "listen": "", "port": 443, "dest": "www.apple.com:443",
+                "server_names": ["www.apple.com"], "private_key": "k", "short_ids": ["ab"],
+                "flow": "xtls-rprx-vision", "users": [{ "key": "u1", "uuid": "x" }],
+            }],
+            "routing": {
+                "block_private": true, "block_bittorrent": true, "blocked_ips": [],
+                "custom_outbounds": [], "custom_rules": [],
+            },
+        }))
+        .unwrap();
+        let inbound = &state.inbounds[0];
+        assert!(
+            matches!(&inbound.protocol, Protocol::Vless { dest, .. } if dest == "www.apple.com:443")
+        );
+        assert_eq!((inbound.users.len(), state.lines.len()), (1, 0));
+        let again: DesiredState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(again, state);
     }
 }

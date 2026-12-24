@@ -3,6 +3,7 @@
 mod account;
 mod customers;
 mod data;
+mod exits;
 mod inbounds;
 mod money;
 mod nodes;
@@ -31,6 +32,7 @@ pub fn router(app: &Arc<App>) -> Router {
         .merge(account::router())
         .merge(customers::router())
         .merge(data::router())
+        .merge(exits::router())
         .merge(inbounds::router())
         .merge(money::router())
         .merge(nodes::router())

@@ -8,6 +8,7 @@ import {
   MoreOutlined,
   PlusOutlined,
   RedoOutlined,
+  SwapOutlined,
   ToolOutlined,
 } from '@ant-design/icons'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
@@ -44,11 +45,13 @@ import {
   useNodes,
   useSettled,
 } from '../components/ui'
-import { bytes, duration } from '../format'
+import { DomainState, DomainWarning } from '../components/Domain'
+import { bytes, dateTime, duration } from '../format'
 import { t } from '../i18n'
-import { InstallWizard, Log } from './Install'
+import { DomainField, InstallWizard, Log } from './Install'
 
-type Open = { kind: 'install' | 'edit' | 'logs' | 'delete'; node: Node } | { kind: 'add' }
+type Kind = 'install' | 'move' | 'edit' | 'logs' | 'delete'
+type Open = { kind: Kind; node: Node } | { kind: 'add' }
 
 export function Servers() {
   const nodes = useNodes()
@@ -77,7 +80,9 @@ export function Servers() {
         ))}
       </div>
       {open?.kind === 'add' && <InstallWizard onClose={close} />}
-      {open?.kind === 'install' && <InstallWizard node={open.node} onClose={close} />}
+      {(open?.kind === 'install' || open?.kind === 'move') && (
+        <InstallWizard node={open.node} moving={open.kind === 'move'} onClose={close} />
+      )}
       {open?.kind === 'edit' && <NodeForm node={open.node} onClose={close} />}
       {open?.kind === 'logs' && <Logs node={open.node} onClose={close} />}
       {open?.kind === 'delete' && <Remove node={open.node} onClose={close} />}
@@ -100,7 +105,8 @@ function Gauge(props: { name: string; value: number; max: number; details: strin
   )
 }
 
-function Card({ node, onOpen }: { node: Node; onOpen: (kind: 'install' | 'edit' | 'logs' | 'delete') => void }) {
+function Card({ node, onOpen }: { node: Node; onOpen: (kind: Kind) => void }) {
+  const { modal } = App.useApp()
   const me = useMe()
   const action = useAction()
   const online = node.state === 'online'
@@ -125,7 +131,14 @@ function Card({ node, onOpen }: { node: Node; onOpen: (kind: 'install' | 'edit' 
               { key: 'edit', icon: <EditOutlined />, label: t('Edit') },
               { key: 'logs', icon: <FileTextOutlined />, label: t('Logs'), disabled: !online },
               { key: 'restart', icon: <RedoOutlined />, label: t('Restart Xray'), disabled: !online },
-              { key: 'install', icon: <ToolOutlined />, label: online ? t('Install again') : t('Install') },
+              {
+                key: 'install',
+                icon: <ToolOutlined />,
+                label: node.state === 'new' ? t('Install') : t('Install again'),
+              },
+              ...(node.state === 'new'
+                ? []
+                : [{ key: 'move', icon: <SwapOutlined />, label: t('Move to another machine …') }]),
               { type: 'divider' },
               { key: 'delete', icon: <DeleteOutlined />, danger: true, label: t('Delete …') },
             ],
@@ -133,7 +146,7 @@ function Card({ node, onOpen }: { node: Node; onOpen: (kind: 'install' | 'edit' 
               if (key === 'restart') {
                 action.run(() => api.post(`nodes/${node.id}/restart`), t('Xray was restarted'))
               } else {
-                onOpen(key as 'install' | 'edit' | 'logs' | 'delete')
+                onOpen(key as Kind)
               }
             },
           }}
@@ -162,6 +175,44 @@ function Card({ node, onOpen }: { node: Node; onOpen: (kind: 'install' | 'edit' 
       {troubles(node).map((text) => (
         <Alert key={text} type="error" showIcon title={text} />
       ))}
+      {node.state !== 'new' && <DomainWarning node={node} />}
+      {node.previous && (
+        <Alert
+          type="info"
+          showIcon
+          title={
+            <>
+              {t('The previous machine {ip} goes on until {time}', {
+                ip: node.previous.ip,
+                time: dateTime(node.previous.until),
+              })}{' '}
+              ·{' '}
+              <button
+                type="button"
+                className="link inline"
+                onClick={() =>
+                  modal.confirm({
+                    title: t('Stop the previous machine {ip}?', { ip: node.previous?.ip ?? '' }),
+                    content: (
+                      <>
+                        <p>
+                          {t('It still serves customers whose apps know the old address. After that it stops by itself.')}
+                        </p>
+                        {t('Customers who are still connected through it have to connect again, to the new one.')}
+                      </>
+                    ),
+                    okText: t('Stop it now'),
+                    okButtonProps: { danger: true },
+                    onOk: () => action.run(() => api.post(`nodes/${node.id}/retire`), t('It stops within seconds')),
+                  })
+                }
+              >
+                {t('Stop it now')}
+              </button>
+            </>
+          }
+        />
+      )}
 
       {online && system && (
         <>
@@ -219,7 +270,7 @@ function Card({ node, onOpen }: { node: Node; onOpen: (kind: 'install' | 'edit' 
         <Button
           size="small"
           loading={action.busy}
-          onClick={() => action.run(() => api.post(`nodes/${node.id}/upgrade`), t('The agent restarts with the new version'))}
+          onClick={() => action.run(() => api.post(`nodes/${node.id}/upgrade`), t('The agent restarts with the new version. Connections are back in a few seconds.'))}
         >
           {t('Update the agent from {old} to {new}', { old: agent.version, new: me.version })}
         </Button>
@@ -233,6 +284,9 @@ const JSON_FIELDS = ['custom_outbounds', 'custom_rules'] as const
 function NodeForm({ node, onClose }: { node: Node; onClose: () => void }) {
   const [form] = Form.useForm()
   const action = useAction(form)
+  const address = Form.useWatch('address', form) ?? node.address
+  // What is found out about the domain in the meantime shows up, too.
+  const current = useNodes().data?.find((n) => n.id === node.id) ?? node
   const list = {
     validator: async (_: unknown, value: string) => {
       if (!value?.trim()) return
@@ -281,13 +335,20 @@ function NodeForm({ node, onClose }: { node: Node; onClose: () => void }) {
         >
           <Input maxLength={64} />
         </Form.Item>
-        <Form.Item
-          name="address"
-          label={t('Address for customers')}
-          extra={t('A domain or IP address. Empty means the address the server connects from.')}
-        >
-          <Input spellCheck={false} placeholder={node.host} />
-        </Form.Item>
+        <DomainField node={node} />
+        {address !== node.address ? (
+          node.state !== 'new' && (
+            <Hint>
+              {t(
+                'Subscriptions get the new address by themselves. Single links and QR codes that were handed out before keep the old one.',
+              )}
+            </Hint>
+          )
+        ) : (
+          <div style={{ marginBottom: 20 }}>
+            <DomainState node={current} />
+          </div>
+        )}
         <Form.Item name="enabled" label={t('In use')} valuePropName="checked">
           <Switch />
         </Form.Item>
@@ -338,6 +399,11 @@ function NodeForm({ node, onClose }: { node: Node; onClose: () => void }) {
                   <Hint>
                     {t(
                       'In the format of Xray’s configuration. The server tests them before they are saved. What is blocked above stays blocked.',
+                    )}
+                  </Hint>
+                  <Hint>
+                    {t(
+                      'For customers with an exit IP, only rules that block something count. Rules with IP addresses do not apply to names there, because the exit looks them up.',
                     )}
                   </Hint>
                   <Form.Item name="custom_outbounds" label={t('Outbounds')} rules={[list]}>

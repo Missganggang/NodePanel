@@ -221,9 +221,10 @@ body {
   margin-bottom: 14px;
 }
 
+/* Six of them, never with one alone in the last line. */
 .tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 14px;
 }
 
@@ -251,9 +252,14 @@ body {
   font-size: 13px;
 }
 
+@media (max-width: 1380px) {
+  .tiles {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 900px) {
   .tiles {
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
     gap: 10px;
   }
 
@@ -263,6 +269,12 @@ body {
 
   .tile-value {
     font-size: 21px;
+  }
+}
+
+@media (max-width: 600px) {
+  .tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -322,6 +334,12 @@ body {
 
 .link:hover {
   text-decoration: underline;
+}
+
+/* In the middle of a sentence it has to be told apart from the words around it. */
+.link.inline {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .dot {
@@ -659,5 +677,55 @@ body {
   * {
     transition: none !important;
     animation-duration: 0.01ms !important;
+  }
+}
+
+/* Links and QR codes */
+
+.address-kind {
+  flex: 0 0 100px;
+}
+
+.codes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
+  gap: 20px 14px;
+  padding: 14px 0 6px;
+  text-align: center;
+}
+
+/* Exits that are given to someone: who they are for stands behind each one. */
+
+.exit-lines {
+  max-height: 46vh;
+  overflow: auto;
+}
+
+.exit-lines > * > .what {
+  flex: 1 1 210px;
+  min-width: 0;
+}
+
+.exit-lines > * > .state {
+  flex: 1 1 210px;
+  min-width: 0;
+}
+
+.exit-lines > * > .who {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .address-kind {
+    flex-basis: 84px;
+  }
+
+  .exit-lines > * {
+    flex-wrap: wrap;
+  }
+
+  .exit-lines > * > .who {
+    flex-basis: 100%;
   }
 }

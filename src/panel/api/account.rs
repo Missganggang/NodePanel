@@ -106,6 +106,7 @@ async fn me(
         "language": settings.language,
         "currency": settings.currency,
         "utc_offset_minutes": settings.utc_offset_minutes,
+        "count_mode": settings.count_mode,
         "sub_url": settings.sub_url(""),
         "telegram": app.bot.name(),
     })))

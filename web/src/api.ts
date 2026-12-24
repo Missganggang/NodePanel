@@ -45,6 +45,13 @@ export const api = {
   post: <T = void>(path: string, body?: unknown) => json<T>('POST', path, body),
   put: <T = void>(path: string, body?: unknown) => json<T>('PUT', path, body),
   delete: <T = void>(path: string, body?: unknown) => json<T>('DELETE', path, body),
+  /** Saves the reply as a file. For questions that are too long for a link. */
+  download: async (path: string, body: unknown, name: string) => {
+    const reply = await send('POST', path, body)
+    const url = URL.createObjectURL(await reply.blob())
+    Object.assign(document.createElement('a'), { href: url, download: name }).click()
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  },
 }
 
 export function query(params: Record<string, string | number | boolean | null | undefined>): string {
@@ -64,6 +71,8 @@ export interface Me {
   language: string
   currency: string
   utc_offset_minutes: number
+  /** What counts for everyone without a rule of their own. */
+  count_mode: CountMode
   sub_url: string
   telegram: string | null
 }
@@ -79,6 +88,9 @@ export interface UsagePoint extends Traffic {
 
 export type Status = 'active' | 'waiting' | 'expired' | 'depleted' | 'disabled'
 export type ResetPeriod = 'never' | 'daily' | 'weekly' | 'monthly'
+/** Which traffic counts, seen from the customer: `down` is what they receive. */
+export type CountMode = 'both' | 'down' | 'up'
+export type Protocol = 'vless' | 'hysteria2'
 
 export interface Customer {
   id: number
@@ -89,6 +101,8 @@ export interface Customer {
   enabled: boolean
   quota_bytes: number
   used_bytes: number
+  /** None means as in the settings. */
+  count_mode: CountMode | null
   total_up: number
   total_down: number
   expires_at: number | null
@@ -109,13 +123,37 @@ export interface Customer {
   refused: number
 }
 
+/** What the list of customers knows on top of that. */
+export interface ListedCustomer extends Customer {
+  /** What their exits are called. */
+  exits: string[]
+}
+
 export interface Link {
   name: string
   node_id: number
   inbound_id: number
+  protocol: Protocol
+  /** Number of the link among those the customer has on the same inbound. */
+  slot: number
+  exit_id: number | null
   host: string
   port: number
   url: string
+}
+
+/** Everything to hand to a customer. */
+export interface Addresses {
+  id: number
+  name: string
+  sub_url: string
+  links: Link[]
+}
+
+/** One of a customer's ways out: an exit, or the server itself. New ones have no number yet. */
+export interface Line {
+  slot: number | null
+  exit_id: number | null
 }
 
 export interface Device {
@@ -127,6 +165,8 @@ export interface Device {
 export interface CustomerDetail extends Customer {
   sub_url: string
   inbound_ids: number[]
+  /** Empty for the usual single one that leaves from the server itself. */
+  lines: Line[]
   links: Link[]
   usage: UsagePoint[]
   active_devices: Device[]
@@ -142,6 +182,7 @@ export interface Plan {
   quota_bytes: number
   duration_days: number
   reset_period: ResetPeriod
+  count_mode: CountMode | null
   ip_limit: number
   all_inbounds: boolean
   inbound_ids: number[]
@@ -150,12 +191,22 @@ export interface Plan {
   customers: number
 }
 
+/** Where the domain of a server leads. */
+export type Place =
+  | { state: 'here' | 'previous' | 'cloudflare' | 'nowhere' | 'unknown' }
+  | { state: 'elsewhere' | 'open'; ips: string[] }
+
 export interface Node {
   id: number
   name: string
   address: string
   /** Where customers connect; empty while unknown. */
   host: string
+  /** The address its domain has to lead to; empty while unknown. */
+  ip: string
+  place: Place | null
+  /** The machine that was this server before and still serves customers. */
+  previous: { ip: string; until: number; seen_at: number | null } | null
   enabled: boolean
   sort: number
   traffic_rate: number
@@ -167,7 +218,6 @@ export interface Node {
   note: string
   state: 'new' | 'online' | 'offline'
   seen_at: number | null
-  join_expires_at: number | null
   inbounds: number
   traffic_today: number
   traffic_month: number
@@ -200,6 +250,7 @@ export interface Inbound {
   id: number
   node_id: number
   node_name: string
+  protocol: Protocol
   remark: string
   enabled: boolean
   listen: string
@@ -211,12 +262,49 @@ export interface Inbound {
   short_ids: string[]
   fingerprint: string
   flow: string
+  obfs: string
   public_host: string
   public_port: number | null
   up: number
   down: number
   customers: number
   discouraged: boolean
+}
+
+/** How to reach a SOCKS5 server. */
+export interface Socks {
+  host: string
+  port: number
+  username: string
+  password: string
+}
+
+export interface Exit extends Socks {
+  id: number
+  /** What the admin calls it; empty for the title it has by itself. */
+  name: string
+  title: string
+  enabled: boolean
+  expires_at: number | null
+  note: string
+  /** The address websites see, and its country as two letters. */
+  ip: string
+  country: string
+  up: number
+  down: number
+  created_at: number
+  /** `partly`: some servers get through, others do not. */
+  state: 'off' | 'unchecked' | 'works' | 'partly' | 'broken'
+  checks: {
+    node_id: number
+    node: string
+    checked_at: number
+    error: string | null
+    latency_ms: number
+    udp: boolean | null
+  }[]
+  checking: boolean
+  customers: { id: number; name: string }[]
 }
 
 export interface TargetCheck {

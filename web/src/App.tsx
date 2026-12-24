@@ -3,6 +3,7 @@ import {
   CloudServerOutlined,
   DashboardOutlined,
   FileTextOutlined,
+  GlobalOutlined,
   LoginOutlined,
   LogoutOutlined,
   MenuOutlined,
@@ -20,11 +21,12 @@ import zhCN from 'antd/locale/zh_CN'
 import { type ReactNode, createContext, useContext, useEffect, useState } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router'
 import { ApiError, type Me, api, session } from './api'
-import { Waiting, troubles, useNodes } from './components/ui'
+import { Waiting, troubles, useExitFigures, useNodes } from './components/ui'
 import { locale } from './format'
 import { type Language, setLanguage, t } from './i18n'
 import { Activity } from './pages/Activity'
 import { Customers } from './pages/Customers'
+import { Exits } from './pages/Exits'
 import { Inbounds } from './pages/Inbounds'
 import { Login } from './pages/Login'
 import { Overview } from './pages/Overview'
@@ -96,10 +98,12 @@ function Side(props: { onLanguage: (language: Language) => void }) {
   const trouble = (useNodes().data ?? []).filter(
     (n) => n.enabled && (n.state === 'offline' || troubles(n).length > 0),
   ).length
-  const items: [string, ReactNode, string, number?][] = [
+  const badExits = useExitFigures().data?.trouble
+  const items: [path: string, icon: ReactNode, name: string, count?: number, about?: string][] = [
     ['/', <DashboardOutlined key="i" />, t('Overview')],
     ['/customers', <TeamOutlined key="i" />, t('Customers')],
-    ['/servers', <CloudServerOutlined key="i" />, t('Servers'), trouble],
+    ['/exits', <GlobalOutlined key="i" />, t('Exit IPs'), badExits, t('Exit IPs with a problem')],
+    ['/servers', <CloudServerOutlined key="i" />, t('Servers'), trouble, t('Servers with a problem')],
     ['/inbounds', <LoginOutlined key="i" />, t('Inbounds')],
     ['/plans', <TagsOutlined key="i" />, t('Plans')],
     ['/payments', <AccountBookOutlined key="i" />, t('Payments')],
@@ -113,11 +117,11 @@ function Side(props: { onLanguage: (language: Language) => void }) {
         <span>{me.brand}</span>
       </div>
       <nav className="nav">
-        {items.map(([path, icon, name, count]) => (
+        {items.map(([path, icon, name, count, about]) => (
           <NavLink key={path} to={path} end={path === '/'}>
             {icon}
             {name}
-            {!!count && <Badge className="count" count={count} title={t('Servers with a problem')} />}
+            {!!count && <Badge className="count" count={count} title={about} />}
           </NavLink>
         ))}
       </nav>
@@ -175,6 +179,7 @@ function Shell(props: { onLanguage: (language: Language) => void }) {
       <Routes>
         <Route path="/" element={<Overview />} />
         <Route path="/customers" element={<Customers />} />
+        <Route path="/exits" element={<Exits />} />
         <Route path="/servers" element={<Servers />} />
         <Route path="/inbounds" element={<Inbounds />} />
         <Route path="/plans" element={<Plans />} />

@@ -2,7 +2,7 @@
 
 use super::AgentConfig;
 use crate::shared::{
-    CommandResult, NODE_REMOVED, PanelAddress, Report, WATCH_HOLD_SECS, WatchReply,
+    AGENT_LEVEL, CommandResult, NODE_REMOVED, PanelAddress, Report, WATCH_HOLD_SECS, WatchReply,
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -47,10 +47,12 @@ impl PanelClient {
             route.pins = pins;
             changed = true;
         }
-        if !route.urls.contains(&panel.url) {
-            route.urls.insert(0, panel.url.clone());
-            route.urls.truncate(REMEMBERED);
-            changed = true;
+        for (place, url) in [&panel.url].into_iter().chain(&panel.from_outside).enumerate() {
+            if !route.urls.contains(url) {
+                route.urls.insert(place, url.clone());
+                route.urls.truncate(REMEMBERED);
+                changed = true;
+            }
         }
         Ok(changed.then(|| (route.urls.clone(), route.pins.clone())))
     }
@@ -101,7 +103,8 @@ impl PanelClient {
 
     pub async fn watch(&self, rev: &str) -> Result<WatchReply> {
         let timeout = Duration::from_secs(WATCH_HOLD_SECS + 15);
-        let reply = self.send(Method::GET, &format!("watch?rev={rev}"), timeout, |r| r).await?;
+        let path = format!("watch?rev={rev}&v={AGENT_LEVEL}");
+        let reply = self.send(Method::GET, &path, timeout, |r| r).await?;
         Ok(reply.json().await?)
     }
 
@@ -190,7 +193,8 @@ mod tests {
             secret: String::new(),
         })
         .unwrap();
-        let moved = PanelAddress { url: "https://new".into(), pins: vec![pin('A')] };
+        let moved =
+            PanelAddress { url: "https://new".into(), pins: vec![pin('A')], from_outside: None };
         let (urls, pins) = client.learn(&moved).unwrap().unwrap();
         assert_eq!((urls, pins.len()), (vec!["https://new".into(), "https://old".into()], 1));
         // Only the old address answers: it goes first again, and hearing the same news changes
@@ -201,5 +205,14 @@ mod tests {
         let rekeyed = PanelAddress { pins: vec![pin('E'), pin('I')], ..moved };
         assert_eq!(client.learn(&rekeyed).unwrap().unwrap().1, [pin('E'), pin('I'), pin('A')]);
         assert!(client.learn(&rekeyed).unwrap().is_none());
+
+        // Beside the panel, the way in from outside is only for later.
+        client.worked("https://new");
+        let beside =
+            |outside: &str| PanelAddress { from_outside: Some(outside.into()), ..rekeyed.clone() };
+        let urls = |outside| client.learn(&beside(outside)).unwrap().map(|(urls, _)| urls);
+        assert_eq!(urls("https://a").unwrap(), ["https://new", "https://a", "https://old"]);
+        assert_eq!(urls("https://a"), None);
+        assert_eq!(urls("https://b").unwrap(), ["https://new", "https://b", "https://a"]);
     }
 }

@@ -8,6 +8,7 @@ use super::{
     customers::{self, CustomerInput, DAY, ResetPeriod, valid_sub_token},
     db::write_private,
     error::{ApiResult, bad},
+    exits::{self, Line, Socks},
     inbounds::{self, FINGERPRINTS, InboundInput, VISION},
     settings::{Settings, valid_path},
 };
@@ -27,6 +28,8 @@ pub struct Preview {
     pub inbounds: Vec<Found>,
     /// Those who use at least one inbound that can be taken over.
     pub customers: usize,
+    /// SOCKS5 servers that some of them leave through.
+    pub exits: usize,
     /// Time of the latest change or connection. An old one gives away a stale copy.
     pub newest: Option<i64>,
     /// Port and path of the old subscription addresses.
@@ -65,6 +68,7 @@ pub struct Choice {
 pub struct Outcome {
     pub inbounds: usize,
     pub customers: usize,
+    pub exits: usize,
     /// Things the admin should know, as a code for the interface and the names concerned.
     pub notes: BTreeMap<&'static str, Vec<String>>,
 }
@@ -72,6 +76,142 @@ pub struct Outcome {
 struct Source {
     inbounds: Vec<(Found, InboundInput)>,
     clients: Vec<Client>,
+    ways: Ways,
+}
+
+/// Where 3x-ui lets customers leave, from its Xray settings.
+#[derive(Default)]
+struct Ways {
+    /// By the name of the outbound.
+    outbounds: HashMap<String, Out>,
+    /// For whom no rule fits.
+    default: String,
+    /// The first one that fits counts.
+    rules: Vec<Rule>,
+    /// Names of the inbounds in the rules.
+    tags: HashMap<i64, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Out {
+    Server,
+    Socks(Socks),
+    /// Something that does not exist here, such as another proxy protocol.
+    Other,
+}
+
+/// Empty lists mean anyone, and any inbound.
+struct Rule {
+    users: Vec<String>,
+    inbounds: Vec<String>,
+    outbound: String,
+}
+
+impl Ways {
+    fn read(db: &Connection) -> Result<Self> {
+        let mut ways = Self::default();
+        // Not there unless the admin has ever changed something.
+        let config: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap_or_default();
+        let config: Value =
+            config.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        for outbound in config["outbounds"].as_array().into_iter().flatten() {
+            let tag = text(&outbound["tag"]);
+            if ways.outbounds.is_empty() {
+                ways.default = tag.clone();
+            }
+            ways.outbounds.insert(tag, Out::read(outbound));
+        }
+        let rules = config["routing"]["rules"].as_array();
+        ways.rules = rules.into_iter().flatten().filter_map(Rule::read).collect();
+        if let Ok(mut q) = db.prepare("SELECT id, tag FROM inbounds") {
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))?;
+            for row in rows {
+                let (id, tag) = row?;
+                ways.tags.insert(id, tag.unwrap_or_default());
+            }
+        }
+        Ok(ways)
+    }
+
+    /// Where a customer leaves who came in by this inbound, and what that is called.
+    fn of(&self, name: &str, inbound: i64) -> (&str, Out) {
+        let tag = self.tags.get(&inbound).map_or("", String::as_str);
+        let has = |list: &[String], text: &str| {
+            list.is_empty() || list.iter().any(|t| t.eq_ignore_ascii_case(text))
+        };
+        let rule = self.rules.iter().find(|r| has(&r.users, name) && has(&r.inbounds, tag));
+        let way = rule.map_or(&self.default, |r| &r.outbound);
+        (way, self.outbounds.get(way).cloned().unwrap_or(Out::Server))
+    }
+}
+
+impl Out {
+    fn read(outbound: &Value) -> Self {
+        let settings = &outbound["settings"];
+        match outbound["protocol"].as_str().unwrap_or_default() {
+            "freedom" | "direct" | "blackhole" | "block" => Self::Server,
+            "socks" => {
+                let server = settings["servers"].get(0).unwrap_or(settings);
+                let login = server["users"].get(0).unwrap_or(server);
+                let port = int(&server["port"]).try_into().unwrap_or(0);
+                let (user, password) = (text(&login["user"]), text(&login["pass"]));
+                Socks::new(text(&server["address"]), port, (&user, &password))
+                    .check()
+                    .map_or(Self::Other, Self::Socks)
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+impl Rule {
+    /// Only rules about customers and inbounds. All others are about certain sites.
+    fn read(rule: &Value) -> Option<Self> {
+        const HARMLESS: [&str; 8] = [
+            "type",
+            "user",
+            "inboundTag",
+            "outboundTag",
+            "network",
+            "ruleTag",
+            "enabled",
+            "remark",
+        ];
+        let fields = rule.as_object()?;
+        let empty = |v: &Value| match v {
+            Value::Null => true,
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            _ => false,
+        };
+        if rule["enabled"] == false
+            || fields.iter().any(|(key, v)| !HARMLESS.contains(&key.as_str()) && !empty(v))
+        {
+            return None;
+        }
+        // Xray takes lists, and text with commas.
+        let list = |value: &Value| -> Vec<String> {
+            let one = |v: &Value| text(v).split(',').map(|t| t.trim().into()).collect::<Vec<_>>();
+            let all =
+                value.as_array().map_or_else(|| one(value), |a| a.iter().flat_map(one).collect());
+            all.into_iter().filter(|t: &String| !t.is_empty()).collect()
+        };
+        // Websites are visited over TCP.
+        let networks = list(&rule["network"]);
+        if !networks.is_empty() && !networks.iter().any(|n| n.eq_ignore_ascii_case("tcp")) {
+            return None;
+        }
+        Some(Self {
+            users: list(&rule["user"]),
+            inbounds: list(&rule["inboundTag"]),
+            outbound: Some(text(&rule["outboundTag"])).filter(|t| !t.is_empty())?,
+        })
+    }
 }
 
 struct Client {
@@ -159,12 +299,21 @@ fn preview(path: &Path) -> Result<Preview> {
     }
     let usable: Vec<i64> =
         source.inbounds.iter().filter(|(f, _)| f.problem.is_none()).map(|(f, _)| f.id).collect();
+    let mut exits = HashSet::new();
+    for client in &source.clients {
+        for id in client.inbounds.iter().filter(|id| usable.contains(id)) {
+            if let Out::Socks(socks) = source.ways.of(&client.input.name, *id).1 {
+                exits.insert(socks);
+            }
+        }
+    }
     Ok(Preview {
         customers: source
             .clients
             .iter()
             .filter(|c| c.inbounds.iter().any(|id| usable.contains(id)))
             .count(),
+        exits: exits.len(),
         newest: (newest > 0).then_some(newest),
         inbounds: source.inbounds.into_iter().map(|(found, _)| found).collect(),
         sub_port: uses_subscriptions
@@ -307,7 +456,7 @@ fn read(db: &Connection) -> Result<Source> {
         input.flow =
             if here.is_empty() || vision * 2 >= here.len() { VISION.into() } else { String::new() };
     }
-    Ok(Source { inbounds, clients })
+    Ok(Source { inbounds, clients, ways: Ways::read(db)? })
 }
 
 /// Inbounds can clear the traffic of everyone on them. Also marks those with limits of their own.
@@ -520,7 +669,7 @@ fn take_over(
         // Changed in place, it stays part of plans and open to those who have it already.
         let here: Option<i64> = db
             .query_row(
-                "SELECT id FROM inbounds WHERE node_id = ?1 AND port = ?2",
+                "SELECT id FROM inbounds WHERE node_id = ?1 AND port = ?2 AND protocol = 'vless'",
                 params![choice.node_id, input.port],
                 |r| r.get(0),
             )
@@ -547,9 +696,15 @@ fn take_over(
     let mut note = |code: &'static str, name: &str| {
         outcome.notes.entry(code).or_default().push(name.to_string());
     };
+    // The server's Hysteria2 inbounds are a second way in, which they did not have until now.
+    let beside: Vec<i64> = db
+        .prepare("SELECT id FROM inbounds WHERE node_id = ?1 AND protocol = 'hysteria2'")?
+        .query_map([choice.node_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut count = 0;
+    let mut used_exits = HashSet::new();
     for client in &source.clients {
-        let inbound_ids: Vec<i64> =
+        let mut inbound_ids: Vec<i64> =
             client.inbounds.iter().filter_map(|id| new_ids.get(id).copied()).collect();
         if inbound_ids.is_empty() {
             note("left_out", &client.input.name);
@@ -566,6 +721,7 @@ fn take_over(
                 .optional()?
         {
             let everywhere = customers::allow(db, id, &inbound_ids)?;
+            customers::allow(db, id, &beside)?;
             note(if everywhere { "skipped" } else { "plan_without" }, &client.input.name);
             continue;
         }
@@ -601,7 +757,31 @@ fn take_over(
         if client.unknown_interval {
             note("unknown_interval", &input.name);
         }
+        // Here a customer's way out does not depend on the inbound, but there can be several.
+        let mut lines: Vec<Line> = vec![];
+        for inbound in client.inbounds.iter().filter(|id| new_ids.contains_key(id)) {
+            let exit_id = match source.ways.of(&client.input.name, *inbound) {
+                (_, Out::Server) => None,
+                (tag, Out::Socks(socks)) => {
+                    let note = format!("3x-ui: {tag}");
+                    exits::add(db, &[(socks, String::new())], None, &note, now)?.pop()
+                }
+                (tag, Out::Other) => {
+                    note("other_exit", &format!("{} ({tag})", input.name));
+                    None
+                }
+            };
+            if !lines.iter().any(|l| l.exit_id == exit_id) {
+                lines.push(Line { slot: None, exit_id });
+            }
+            used_exits.extend(exit_id);
+        }
+        if lines.len() > 1 {
+            note("several_exits", &input.name);
+        }
+        input.lines = Some(lines);
         input.access = Some("custom".into());
+        inbound_ids.extend(&beside);
         input.inbound_ids = inbound_ids;
         let id = customers::create(db, &input, now, settings.offset())
             .map_err(|e| bad(e.code, format!("{}: {}", input.name, e.message)))?;
@@ -622,13 +802,14 @@ fn take_over(
         count += 1;
     }
     outcome.customers = count;
+    outcome.exits = used_exits.len();
     Ok(outcome)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panel::db::in_memory;
+    use crate::panel::{db::in_memory, inbounds::Kind};
     use serde_json::json;
 
     const KEY: &str = "UEYvuZTfad-Jq4O7OM-SQk0Blr64Xi5JNm2azTi9CU8";
@@ -818,14 +999,64 @@ mod tests {
     }
 
     #[test]
+    fn customers_keep_leaving_through_their_socks_servers() {
+        let old = old_layout();
+        let socks = |address: &str| json!({ "address": address, "port": 1080, "users": [{ "user": "u", "pass": "p" }] });
+        let config = json!({
+            "outbounds": [
+                { "tag": "direct", "protocol": "freedom", "settings": {} },
+                { "tag": "us", "protocol": "socks", "settings": { "servers": [socks("203.0.113.7")] } },
+                { "tag": "jp", "protocol": "socks",
+                  "settings": { "address": "jp.example.com", "port": 1081, "user": "u", "pass": "p" } },
+                { "tag": "warp", "protocol": "wireguard", "settings": {} },
+            ],
+            "routing": { "rules": [
+                { "type": "field", "domain": ["geosite:openai"], "outboundTag": "warp" },
+                { "type": "field", "user": ["ben"], "outboundTag": "warp" },
+                { "type": "field", "user": "Carl", "network": "tcp,udp", "outboundTag": "direct" },
+                { "type": "field", "inboundTag": ["in-443-tcp"], "network": "udp", "outboundTag": "direct" },
+                { "type": "field", "inboundTag": ["in-443-tcp"], "outboundTag": "us" },
+                { "type": "field", "inboundTag": ["in-8443-tcp"], "outboundTag": "jp" },
+            ]},
+        });
+        old.execute(
+            "INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?1)",
+            [config.to_string()],
+        )
+        .unwrap();
+        old.execute("UPDATE inbounds SET tag = 'in-' || port || '-tcp'", []).unwrap();
+
+        let source = read(&old).unwrap();
+        let db = target();
+        let outcome =
+            take_over(&db, &source, &choose(&[1, 2]), &Settings::default(), now()).unwrap();
+        assert_eq!(outcome.exits, 2);
+        let pool = exits::list(&db).unwrap();
+        let hosts: Vec<_> = pool.iter().map(|e| (e.id, e.socks.host.as_str(), &e.note)).collect();
+        let notes = ["3x-ui: us".to_string(), "3x-ui: jp".to_string()];
+        assert_eq!(hosts, [(2, "jp.example.com", &notes[1]), (1, "203.0.113.7", &notes[0])]);
+        let lines = |name: &str| {
+            let customer = customers::find(&db, "u.name = :key", name, now()).unwrap().unwrap();
+            exits::lines(&db, customer.id).unwrap().iter().map(|l| l.exit_id).collect::<Vec<_>>()
+        };
+        // Anna's old links have the same id everywhere, so the first of her exits is behind them.
+        assert_eq!(lines("anna"), [Some(1), Some(2)]);
+        assert_eq!(outcome.notes["several_exits"], ["anna"]);
+        assert_eq!(outcome.notes["other_exit"], ["ben (warp)"]);
+        assert!(lines("ben").is_empty() && lines("carl").is_empty());
+    }
+
+    #[test]
     fn an_inbound_on_the_same_port_is_only_replaced_when_asked_and_keeps_its_customers() {
         let old = old_layout();
         let source = read(&old).unwrap();
         let db = target();
         let settings = Settings::default();
-        // What "Add a server" creates, with a customer who may use exactly this inbound.
-        let own = InboundInput { node_id: 1, ..Default::default() };
-        let own = inbounds::save(&db, None, &own, 0).unwrap();
+        // What "Add a server" creates, with a customer who may use only the first inbound.
+        let [own, beside] = [Kind::Vless, Kind::Hysteria2].map(|protocol| {
+            let input = InboundInput { node_id: 1, protocol, ..Default::default() };
+            inbounds::save(&db, None, &input, 0).unwrap()
+        });
         let zoe = CustomerInput {
             name: "zoe".into(),
             access: Some("custom".into()),
@@ -840,8 +1071,10 @@ mod tests {
         let outcome = take_over(&db, &source, &replace, &settings, now()).unwrap();
         assert_eq!((outcome.inbounds, outcome.customers), (2, 3));
         let list = inbounds::list(&db).unwrap();
-        assert_eq!((list.len(), list[0].id, list[0].private_key.as_str()), (2, own, KEY));
+        assert_eq!((list.len(), list[0].id, list[0].private_key.as_str()), (3, own, KEY));
         assert_eq!(customers::inbound_ids(&db, zoe).unwrap(), [own]);
+        let carl = customers::find(&db, "u.name = :key", "carl", now()).unwrap().unwrap();
+        assert_eq!(customers::inbound_ids(&db, carl.id).unwrap(), [own, beside]);
 
         // A later file adds those who are new since then.
         let again = take_over(&db, &source, &replace, &settings, now()).unwrap();
@@ -850,7 +1083,7 @@ mod tests {
             (0, &["anna", "ben", "carl"].map(String::from)[..])
         );
         assert!(!again.notes.contains_key("renamed"), "nobody got another name");
-        assert_eq!(inbounds::list(&db).unwrap().len(), 2);
+        assert_eq!(inbounds::list(&db).unwrap().len(), 3);
 
         // 3x-ui allows the same port on two addresses. One must not overwrite the other.
         old.execute("UPDATE inbounds SET port = 443 WHERE id = 2", []).unwrap();

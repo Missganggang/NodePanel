@@ -72,6 +72,8 @@ interface Preview {
   found: {
     inbounds: { id: number; remark: string; port: number; clients: number; problem: string | null }[]
     customers: number
+    /** SOCKS5 servers that customers leave through. */
+    exits: number
     /** Time of the latest change or connection. */
     newest: number | null
     sub_port: number | null
@@ -82,6 +84,7 @@ interface Preview {
 interface Outcome {
   inbounds: number
   customers: number
+  exits: number
   notes: Record<string, string[]>
 }
 
@@ -116,6 +119,12 @@ function noteText(code: string): string {
       unknown_interval: t('Renewed or reset at an interval that does not exist here. Please check them:'),
       left_out: t('Left out, because they only use inbounds that were not taken over:'),
       inbound_limits: t('These inbounds had an end date or a traffic limit of their own, which does not exist here:'),
+      several_exits: t(
+        'Left through several exit IPs, one for each inbound. The links they have now all use the first one; their subscription has the others:',
+      ),
+      other_exit: t(
+        'Left through something other than a SOCKS5 server. Here they leave from the server itself, until you give them an exit IP:',
+      ),
     }[code] ?? code
   )
 }
@@ -136,15 +145,16 @@ function Import({ settings }: { settings: PanelSettings }) {
   const ready = server?.state === 'online' && server.status?.xray.state === 'running'
   const found = preview?.found
   const ports = found?.inbounds.filter((i) => chosen.includes(i.id)).map((i) => i.port) ?? []
+  const there = inbounds.data?.filter((i) => i.node_id === target) ?? []
   // Every server gets an inbound on port 443 when it is added, and 3x-ui mostly brings one, too.
-  const replaced = inbounds.data?.filter((i) => i.node_id === target && ports.includes(i.port)) ?? []
+  const replaced = there.filter((i) => i.protocol === 'vless' && ports.includes(i.port))
   const oldAddress = found?.sub_port && found.sub_path && (found.sub_port !== settings.sub_port || found.sub_path !== settings.sub_path)
 
   return (
     <Panel title={t('Move over from 3x-ui')}>
       <Hint>
         {t(
-          'Takes over VLESS + TCP + REALITY inbounds and their customers with keys, UUIDs, limits and used traffic. Customers do not have to change anything. In 3x-ui, get the file with Backup & Restore → Back Up. A copy of x-ui.db is not enough: the latest changes are in another file.',
+          'Takes over VLESS + TCP + REALITY inbounds and their customers with keys, UUIDs, limits, used traffic and SOCKS5 exit IPs. Customers do not have to change anything. In 3x-ui, get the file with Backup & Restore → Back Up. A copy of x-ui.db is not enough: the latest changes are in another file.',
         )}
       </Hint>
       {!preview && (
@@ -176,6 +186,8 @@ function Import({ settings }: { settings: PanelSettings }) {
             />
           )}
           <p>
+            {found.exits > 0 &&
+              `${t('{n} SOCKS5 {n|server|servers} found, and who leaves through which one. They become exit IPs.', { n: found.exits })} `}
             {t('{n} {n|customer|customers} found. Choose the inbounds to take over:', { n: found.customers })}
           </p>
           <Checkbox.Group
@@ -216,6 +228,9 @@ function Import({ settings }: { settings: PanelSettings }) {
               }
             />
           )}
+          {there.some((i) => i.protocol === 'hysteria2') && (
+            <Hint>{t('Customers also get Hysteria2 on this server, as a second entry in their apps.')}</Hint>
+          )}
           <Hint>
             {t(
               '3x-ui can keep running until this is done. When the server has another IP address, customers with single links need new ones; subscriptions update themselves.',
@@ -223,7 +238,7 @@ function Import({ settings }: { settings: PanelSettings }) {
           </Hint>
           <Hint>
             {t(
-              'If 3x-ui ran an Xray version before 26.9.9, the customers’ apps may be too old for newer ones. Then set the version on all servers to 26.3.27 first.',
+              'If 3x-ui ran an Xray version before 26.9.9, some customers may have apps that are too old now: they need Xray 25.6.8, mihomo 1.19.10 or sing-box 1.14.5 inside, or later. Have them update first.',
             )}
           </Hint>
           <div className="row">
@@ -258,6 +273,12 @@ function Import({ settings }: { settings: PanelSettings }) {
               inbounds: outcome.inbounds,
               customers: outcome.customers,
             })}
+            description={
+              outcome.exits > 0 &&
+              t('{n} {n|exit IP was|exit IPs were} added to the pool and given to those who used them before.', {
+                n: outcome.exits,
+              })
+            }
           />
           {Object.entries(outcome.notes).map(([code, names]) => (
             <Alert

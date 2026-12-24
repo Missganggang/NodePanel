@@ -39,6 +39,18 @@ message GetInboundUserRequest {
 message GetInboundUserResponse {
   repeated xray.common.protocol.User users = 1;
 }
+message AddOutboundRequest {
+  xray.core.OutboundHandlerConfig outbound = 1;
+}
+message AddOutboundResponse {}
+message RemoveOutboundRequest {
+  string tag = 1;
+}
+message RemoveOutboundResponse {}
+message ListOutboundsRequest {}
+message ListOutboundsResponse {
+  repeated xray.core.OutboundHandlerConfig outbounds = 1;
+}
 
 service HandlerService {
   rpc AddInbound(AddInboundRequest) returns (AddInboundResponse) {}
@@ -46,4 +58,7 @@ service HandlerService {
   rpc AlterInbound(AlterInboundRequest) returns (AlterInboundResponse) {}
   rpc ListInbounds(ListInboundsRequest) returns (ListInboundsResponse) {}
   rpc GetInboundUsers(GetInboundUserRequest) returns (GetInboundUserResponse) {}
+  rpc AddOutbound(AddOutboundRequest) returns (AddOutboundResponse) {}
+  rpc RemoveOutbound(RemoveOutboundRequest) returns (RemoveOutboundResponse) {}
+  rpc ListOutbounds(ListOutboundsRequest) returns (ListOutboundsResponse) {}
 }

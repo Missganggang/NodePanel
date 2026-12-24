@@ -2,14 +2,17 @@
 
 use super::{
     customers::{HAS_ACCESS, MAY_CONNECT},
+    exits,
+    inbounds::{self, Inbound, Kind},
     settings::Settings,
 };
 use crate::{
-    shared::{BlockedIp, DesiredState, InboundSpec, RoutingSpec, UserSpec},
+    shared::{AGENT_LEVEL, BlockedIp, DesiredState, InboundSpec, Protocol, RoutingSpec, UserSpec},
     util::hash_token,
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, named_params};
+use std::collections::HashSet;
 
 pub fn user_key(id: i64) -> String {
     format!("u{id}")
@@ -24,11 +27,13 @@ pub fn parse_id(key: &str, prefix: &str) -> Option<i64> {
     key.strip_prefix(prefix)?.parse().ok()
 }
 
+/// `level` is what the node's agent understands, see [`AGENT_LEVEL`].
 pub fn desired_state(
     db: &Connection,
     settings: &Settings,
     refused: Vec<BlockedIp>,
     node_id: i64,
+    level: u32,
     now: i64,
 ) -> Result<DesiredState> {
     let (enabled, routing, log_connections) = db.query_row(
@@ -45,55 +50,71 @@ pub fn desired_state(
                     blocked_ips: refused,
                     custom_outbounds: list(r.get(3)?),
                     custom_rules: list(r.get(4)?),
+                    shut_out: vec![],
                 },
                 r.get(5)?,
             ))
         },
     )?;
-    let mut inbounds = if enabled { inbounds(db, node_id)? } else { vec![] };
+    let listeners = if enabled { inbounds::enabled_on(db, node_id)? } else { vec![] };
+    let mut specs = vec![];
+    let mut seen = HashSet::new();
     let mut users = db.prepare_cached(&format!(
         "SELECT u.id, u.uuid FROM users u, inbounds i
          WHERE i.id = :inbound AND {MAY_CONNECT} AND {HAS_ACCESS} ORDER BY u.id"
     ))?;
-    for (id, spec) in &mut inbounds {
-        spec.users = users
-            .query_map(named_params! { ":inbound": *id, ":now": now }, |r| {
-                Ok(UserSpec { key: user_key(r.get(0)?), uuid: r.get(1)? })
-            })?
+    for listener in listeners {
+        let row = |r: &rusqlite::Row| {
+            let id = r.get(0)?;
+            seen.insert(id);
+            Ok(UserSpec { key: user_key(id), uuid: r.get(1)? })
+        };
+        let users = users
+            .query_map(named_params! { ":inbound": listener.id, ":now": now }, row)?
             .collect::<rusqlite::Result<_>>()?;
+        specs.push(spec(listener, users));
+    }
+    let (mut exits, mut lines) = exits::on_node(db, node_id, &seen)?;
+    if level < AGENT_LEVEL {
+        // This agent would not even notice an exit, and let its customers out under the server's
+        // own address. Better not at all, for the moment until it is updated.
+        let with_exit: HashSet<String> = lines.drain(..).map(|l| l.key).collect();
+        exits.clear();
+        specs.retain(|s| !s.is_udp());
+        specs.iter_mut().for_each(|s| s.users.retain(|u| !with_exit.contains(&u.key)));
     }
     Ok(DesiredState {
         xray_version: settings.xray_version.clone(),
-        inbounds: inbounds.into_iter().map(|(_, spec)| spec).collect(),
+        inbounds: specs,
+        exits,
+        lines,
         routing,
         log_connections,
     })
 }
 
-fn inbounds(db: &Connection, node_id: i64) -> Result<Vec<(i64, InboundSpec)>> {
-    let mut q = db.prepare_cached(
-        "SELECT id, listen, port, dest, server_names, private_key, short_ids, flow
-         FROM inbounds WHERE node_id = ?1 AND enabled = 1 ORDER BY id",
-    )?;
-    let rows = q.query_map([node_id], |r| {
-        let id: i64 = r.get(0)?;
-        let list = |text: String| serde_json::from_str(&text).unwrap_or_default();
-        Ok((
-            id,
-            InboundSpec {
-                tag: inbound_tag(id),
-                listen: r.get(1)?,
-                port: r.get(2)?,
-                dest: r.get(3)?,
-                server_names: list(r.get(4)?),
-                private_key: r.get(5)?,
-                short_ids: list(r.get(6)?),
-                flow: r.get(7)?,
-                users: vec![],
+fn spec(listener: Inbound, users: Vec<UserSpec>) -> InboundSpec {
+    InboundSpec {
+        tag: inbound_tag(listener.id),
+        port: listener.port,
+        users,
+        protocol: match listener.protocol {
+            Kind::Vless => Protocol::Vless {
+                dest: listener.dest,
+                server_names: listener.server_names,
+                private_key: listener.private_key,
+                short_ids: listener.short_ids,
+                flow: listener.flow,
             },
-        ))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+            Kind::Hysteria2 => Protocol::Hysteria {
+                server_name: listener.site().into(),
+                certificate: listener.certificate,
+                certificate_key: listener.certificate_key,
+                obfs: listener.obfs,
+            },
+        },
+        listen: listener.listen,
+    }
 }
 
 /// Identifies a state by its content, so equal states never cause work on a node.
@@ -105,10 +126,14 @@ pub fn revision(state: &DesiredState) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panel::{
-        customers::{self, CustomerInput, DAY},
-        db::in_memory,
-        devices::Devices,
+    use crate::{
+        panel::{
+            customers::{self, CustomerInput, DAY},
+            db::in_memory,
+            devices::Devices,
+            exits::{Line, Socks},
+        },
+        shared::{LineSpec, Way},
     };
     use chrono::FixedOffset;
     use std::collections::HashMap;
@@ -131,9 +156,71 @@ mod tests {
         customers::create(db, &input, 1000, FixedOffset::east_opt(0).unwrap()).unwrap()
     }
 
+    fn state(db: &Connection, node: i64, level: u32, now: i64) -> DesiredState {
+        desired_state(db, &Settings::default(), vec![], node, level, now).unwrap()
+    }
+
     fn keys(db: &Connection, node: i64, now: i64) -> Vec<String> {
-        let state = desired_state(db, &Settings::default(), vec![], node, now).unwrap();
+        let state = state(db, node, AGENT_LEVEL, now);
         state.inbounds.iter().flat_map(|i| i.users.iter().map(|u| u.key.clone())).collect()
+    }
+
+    #[test]
+    fn exits_reach_the_nodes_that_need_them_and_agents_that_know_them() {
+        let db = setup();
+        let udp = inbounds::defaults(1)[1].clone();
+        let udp = inbounds::save(&db, None, &udp, 0).unwrap();
+        let socks = |port| Socks::new("192.0.2.1".into(), port, ("a", "b"));
+        let exits = [(socks(1), "one".into()), (socks(2), "two".into()), (socks(3), String::new())];
+        let ids = exits::add(&db, &exits, None, "", 0).unwrap();
+        let line = |exit_id| Line { slot: None, exit_id };
+        let named = |name: &str, lines: Option<Vec<Line>>| CustomerInput {
+            name: name.into(),
+            uuid: Some(format!("b831381d-6324-4d53-ad4f-{:0>12}", name.len())),
+            lines,
+            ..Default::default()
+        };
+        let plain = add(&db, named("a", None));
+        let one = add(&db, named("bb", Some(vec![line(Some(ids[0])), line(Some(ids[1]))])));
+        let two = add(&db, named("ccc", Some(vec![line(None), line(Some(ids[1]))])));
+        // Expired: neither the customer nor the exit has any business on a node.
+        let lines = Some(vec![line(Some(ids[2]))]);
+        add(&db, CustomerInput { expires_at: Some(1), ..named("dddd", lines) });
+
+        let now = state(&db, 1, AGENT_LEVEL, 1000);
+        assert_eq!(now.inbounds.len(), 2);
+        assert_eq!(
+            (now.inbounds[1].tag.clone(), now.inbounds[1].is_udp()),
+            (inbound_tag(udp), true)
+        );
+        assert_eq!(now.exits.iter().map(|e| e.id).collect::<Vec<_>>(), ids[..2]);
+        let wanted = |user, route, way| LineSpec { key: user_key(user), route, way };
+        let lines = [
+            wanted(one, 0x4d53, Way::Exit(ids[0])),
+            wanted(one, 0x4002, Way::Exit(ids[1])),
+            wanted(two, 0x4d53, Way::Node),
+            wanted(two, 0x4002, Way::Exit(ids[1])),
+        ];
+        assert_eq!(now.lines, lines);
+
+        // The first agents know neither of this.
+        let old = state(&db, 1, 0, 1000);
+        assert_eq!((old.inbounds.len(), old.exits.len(), old.lines.len()), (1, 0, 0));
+        let users: Vec<_> = old.inbounds[0].users.iter().map(|u| u.key.clone()).collect();
+        assert_eq!(users, [user_key(plain)]);
+
+        // Switched off, an exit closes its links. They do not open again without it either.
+        db.execute("UPDATE exits SET enabled = 0 WHERE id = ?1", [ids[0]]).unwrap();
+        assert_eq!(state(&db, 1, AGENT_LEVEL, 1000).lines[0], wanted(one, 0x4d53, Way::Closed));
+        exits::set_lines(&db, one, &[]).unwrap();
+        let after = state(&db, 1, AGENT_LEVEL, 1000).lines;
+        assert_eq!(after[0], wanted(one, 0x4d53, Way::Node));
+        assert_eq!(after.len(), 3);
+        exits::set_lines(&db, one, &[line(Some(ids[1]))]).unwrap();
+        assert_eq!(
+            state(&db, 1, AGENT_LEVEL, 1000).lines[0],
+            wanted(one, 0x4003, Way::Exit(ids[1]))
+        );
     }
 
     #[test]
@@ -176,7 +263,8 @@ mod tests {
     fn the_revision_changes_exactly_when_the_content_does() {
         let db = setup();
         let rev = |devices: &Devices| {
-            let state = desired_state(&db, &Settings::default(), devices.refusals(), 1, 0);
+            let refused = devices.refusals();
+            let state = desired_state(&db, &Settings::default(), refused, 1, AGENT_LEVEL, 0);
             revision(&state.unwrap()).unwrap()
         };
         let mut devices = Devices::default();

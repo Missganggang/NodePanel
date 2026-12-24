@@ -184,6 +184,100 @@ CREATE TABLE audit (
     detail TEXT NOT NULL
 );
 CREATE INDEX audit_time ON audit(at);
+", "
+-- Hysteria2 beside VLESS. One is reached over UDP, the other over TCP, so both can have a port.
+CREATE TABLE new_inbounds (
+    id INTEGER PRIMARY KEY,
+    node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    protocol TEXT NOT NULL DEFAULT 'vless' CHECK (protocol IN ('vless', 'hysteria2')),
+    remark TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    listen TEXT NOT NULL DEFAULT '',
+    port INTEGER NOT NULL,
+    dest TEXT NOT NULL,
+    server_names TEXT NOT NULL,
+    private_key TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    short_ids TEXT NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT 'chrome',
+    flow TEXT NOT NULL DEFAULT 'xtls-rprx-vision',
+    certificate TEXT NOT NULL DEFAULT '',
+    certificate_key TEXT NOT NULL DEFAULT '',
+    obfs TEXT NOT NULL DEFAULT '',
+    public_host TEXT NOT NULL DEFAULT '',
+    public_port INTEGER,
+    up INTEGER NOT NULL DEFAULT 0,
+    down INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE (node_id, protocol, port)
+);
+INSERT INTO new_inbounds (id, node_id, remark, enabled, listen, port, dest, server_names,
+        private_key, public_key, short_ids, fingerprint, flow, public_host, public_port, up, down, created_at)
+    SELECT id, node_id, remark, enabled, listen, port, dest, server_names,
+        private_key, public_key, short_ids, fingerprint, flow, public_host, public_port, up, down, created_at
+    FROM inbounds;
+DROP TABLE inbounds;
+ALTER TABLE new_inbounds RENAME TO inbounds;
+
+-- SOCKS5 servers that customers leave through.
+CREATE TABLE exits (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    password TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    -- Until when it is rented. Only a reminder.
+    expires_at INTEGER,
+    reminded_for INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    -- What sites see.
+    ip TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT '',
+    up INTEGER NOT NULL DEFAULT 0,
+    down INTEGER NOT NULL DEFAULT 0,
+    -- Since when the admins know that it does not work.
+    alerted_at INTEGER,
+    created_at INTEGER NOT NULL,
+    UNIQUE (host, port, username, password)
+);
+-- What each server found out about an exit the last time.
+CREATE TABLE exit_checks (
+    exit_id INTEGER NOT NULL REFERENCES exits(id) ON DELETE CASCADE,
+    node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    checked_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    failures INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    udp INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (exit_id, node_id)
+) WITHOUT ROWID;
+-- The links of customers who have exits. Without an exit a link leaves from the server itself.
+CREATE TABLE user_exits (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slot INTEGER NOT NULL,
+    exit_id INTEGER REFERENCES exits(id),
+    PRIMARY KEY (user_id, slot)
+) WITHOUT ROWID;
+CREATE INDEX user_exits_exit ON user_exits(exit_id);
+-- The highest slot ever given out, so that a link which was taken away never leads elsewhere.
+ALTER TABLE users ADD COLUMN last_slot INTEGER NOT NULL DEFAULT 1;
+
+-- Which traffic counts towards the quota: both, down or up; without it, as in the settings.
+ALTER TABLE users ADD COLUMN count_mode TEXT;
+ALTER TABLE plans ADD COLUMN count_mode TEXT;
+
+-- The install command works as often as needed. Who had this server's place before goes on for a
+-- while, until customers have found the new machine.
+ALTER TABLE nodes ADD COLUMN install_token TEXT;
+ALTER TABLE nodes ADD COLUMN prev_secret_hash TEXT;
+ALTER TABLE nodes ADD COLUMN prev_until INTEGER;
+ALTER TABLE nodes ADD COLUMN prev_ip TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN prev_batch TEXT;
+ALTER TABLE nodes ADD COLUMN prev_seen_at INTEGER;
+CREATE UNIQUE INDEX nodes_prev_secret ON nodes(prev_secret_hash);
 "];
 
 #[derive(Clone)]
@@ -197,6 +291,7 @@ impl Db {
         create_private(path)?;
         let mut connection =
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        keep_copy(&connection, path).context("backing up the database before the update")?;
         prepare(&mut connection)?;
         Ok(Self { connection: Arc::new(Mutex::new(connection)), path: path.into() })
     }
@@ -217,13 +312,19 @@ impl Db {
     }
 }
 
+/// Which entry of `MIGRATIONS` comes next; 0 means a new database.
+fn version(connection: &Connection) -> Result<usize> {
+    let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(version as usize)
+}
+
 pub fn prepare(connection: &mut Connection) -> Result<()> {
+    // Not with foreign keys: replacing a table would delete everything that refers to it.
     connection.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;
          PRAGMA busy_timeout = 5000;",
     )?;
-    let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let version = version as usize;
+    let version = version(connection)?;
     ensure!(
         version <= MIGRATIONS.len(),
         "the database was written by a newer NodePanel; update this one first"
@@ -234,6 +335,20 @@ pub fn prepare(connection: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", done as u32 + 1)?;
         tx.commit()?;
     }
+    connection.execute_batch("PRAGMA foreign_keys = ON")?;
+    Ok(())
+}
+
+/// The way back to the version from before an update, if this start is one.
+fn keep_copy(connection: &Connection, path: &Path) -> Result<()> {
+    let version = version(connection)?;
+    if !(1..MIGRATIONS.len()).contains(&version) {
+        return Ok(());
+    }
+    let copy = path.with_extension(format!("v{version}.db"));
+    // Has to be empty for SQLite, and private.
+    write_private(&copy, &[])?;
+    connection.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
     Ok(())
 }
 
@@ -266,9 +381,82 @@ pub fn in_memory() -> Connection {
     connection
 }
 
+/// Lets the database hold an enum under the names it has in JSON.
+macro_rules! stored_as_text {
+    ($type:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
+        impl rusqlite::types::FromSql for $type {
+            fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+                match value.as_str()? {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err(rusqlite::types::FromSqlError::InvalidType),
+                }
+            }
+        }
+
+        impl rusqlite::ToSql for $type {
+            fn to_sql(&self, value: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                match self { $(Self::$variant => $text,)+ }.to_sql(value)
+            }
+        }
+    };
+}
+pub(crate) use stored_as_text;
+
 /// True for the error SQLite raises when a value has to be unique and is not.
 pub fn is_duplicate(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::SqliteFailure(e, _)
         if e.code == rusqlite::ErrorCode::ConstraintViolation
             && [2067, 1555].contains(&e.extended_code.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_database_keeps_everything_and_leaves_a_copy() {
+        let dir = std::env::temp_dir().join(format!("np-db-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("panel.db");
+        create_private(&path).unwrap();
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(MIGRATIONS[0]).unwrap();
+            old.execute_batch(
+                "PRAGMA user_version = 1; PRAGMA foreign_keys = ON;
+                 INSERT INTO nodes (id, name, created_at) VALUES (1, 'A', 0);
+                 INSERT INTO inbounds (id, node_id, remark, port, dest, server_names, private_key, public_key,
+                    short_ids, flow, public_port, up, created_at)
+                 VALUES (7, 1, 'main', 443, 'x.com:443', '[\"x.com\"]', 'k', 'p', '[\"ab\"]', '', 444, 5, 9);
+                 INSERT INTO plans (id, name, created_at) VALUES (1, 'P', 0);
+                 INSERT INTO plan_inbounds VALUES (1, 7);
+                 INSERT INTO users (id, name, uuid, sub_token, access, created_at) VALUES (1, 'Anna', 'u', 's', 'custom', 0);
+                 INSERT INTO user_inbounds VALUES (1, 7);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.call_sync(|db| {
+            let row = db.query_row(
+                "SELECT protocol, remark, port, dest, private_key, flow, public_port, up, created_at FROM inbounds WHERE id = 7",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?)),
+            )?;
+            let text = |t: &str| t.to_string();
+            assert_eq!(row, (text("vless"), text("main"), 443, text("x.com:443"), text("k"), text(""), 444, 5, 9));
+            let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(count("SELECT COUNT(*) FROM plan_inbounds, user_inbounds"), 1);
+            assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            // The links between tables work with the new one.
+            db.execute("DELETE FROM nodes", [])?;
+            assert_eq!(count("SELECT (SELECT COUNT(*) FROM plan_inbounds) + (SELECT COUNT(*) FROM user_inbounds)"), 0);
+            Ok(())
+        })
+        .unwrap();
+        let copy = Connection::open(dir.join("panel.v1.db")).unwrap();
+        assert!(copy.prepare("SELECT 1 FROM inbounds WHERE id = 7").unwrap().exists([]).unwrap());
+        assert_eq!(copy.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        drop((db, copy));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

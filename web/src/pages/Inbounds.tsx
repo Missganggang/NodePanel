@@ -11,8 +11,10 @@ import {
 } from '@ant-design/icons'
 import { useQuery } from '@tanstack/react-query'
 import {
+  Alert,
   App,
   Button,
+  Checkbox,
   Collapse,
   Dropdown,
   Empty,
@@ -20,16 +22,28 @@ import {
   Input,
   InputNumber,
   Modal,
+  Segmented,
   Select,
+  Space,
   Switch,
   Table,
   type TableProps,
   Tooltip,
 } from 'antd'
 import { useState } from 'react'
-import { type Inbound, api } from '../api'
-import { DestinationField } from '../components/Destination'
-import { Hint, Page, Sheet, Waiting, useAction, useInbounds, useNodes } from '../components/ui'
+import { type Inbound, type Node, type Protocol, api } from '../api'
+import { DEFAULT_DEST, DestinationField } from '../components/Destination'
+import {
+  Hint,
+  PROTOCOLS,
+  Page,
+  ProtocolTag,
+  Sheet,
+  Waiting,
+  useAction,
+  useInbounds,
+  useNodes,
+} from '../components/ui'
 import { bytes } from '../format'
 import { t } from '../i18n'
 import { type Reach, ReachResult } from './Install'
@@ -39,8 +53,12 @@ export function Inbounds() {
   const nodes = useNodes()
   const { modal } = App.useApp()
   const action = useAction()
-  const [editing, setEditing] = useState<Inbound | 'new'>()
+  const [editing, setEditing] = useState<Inbound | { node_id?: number; protocol?: Protocol }>()
   const [testing, setTesting] = useState<{ inbound: Inbound; fresh: boolean }>()
+  // Servers from before this panel knew Hysteria2, and those that were added without it.
+  const without = (nodes.data ?? []).filter(
+    (n) => inbounds.data && !inbounds.data.some((i) => i.node_id === n.id && i.protocol === 'hysteria2'),
+  )
 
   const columns: TableProps<Inbound>['columns'] = [
     {
@@ -54,11 +72,12 @@ export function Inbounds() {
         </>
       ),
     },
+    { title: t('Protocol'), render: (_, i) => <ProtocolTag protocol={i.protocol} /> },
     {
       title: t('Port'),
       render: (_, i) => (
         <span className="numbers nowrap">
-          {i.port}
+          {i.port} <span className="soft small">{i.protocol === 'vless' ? 'TCP' : 'UDP'}</span>
           {i.public_port && i.public_port !== i.port && <span className="soft"> ← {i.public_port}</span>}
         </span>
       ),
@@ -68,7 +87,7 @@ export function Inbounds() {
       render: (_, i) => (
         <span className="row">
           {i.dest.replace(/:443$/, '')}
-          {(i.discouraged || i.port !== 443) && (
+          {(i.discouraged || (i.protocol === 'vless' && i.port !== 443)) && (
             <Tooltip
               title={t('Xray itself warns that this raises the risk of the IP address being blocked in China')}
             >
@@ -142,16 +161,17 @@ export function Inbounds() {
     <Page
       title={t('Inbounds')}
       actions={
-        <Button type="primary" icon={<PlusOutlined />} disabled={!nodes.data?.length} onClick={() => setEditing('new')}>
+        <Button type="primary" icon={<PlusOutlined />} disabled={!nodes.data?.length} onClick={() => setEditing({})}>
           {t('Add an inbound')}
         </Button>
       }
     >
       <Hint>
         {t(
-          'An inbound is a port on a server that customers connect to, with VLESS over TCP and REALITY. Usually one per server is enough.',
+          'An inbound is a port on a server that customers connect to: VLESS over TCP with REALITY, or Hysteria2 over UDP. One of each per server is enough.',
         )}
       </Hint>
+      {without.length > 0 && <AddHysteria nodes={without} onAdd={(node_id) => setEditing({ node_id, protocol: 'hysteria2' })} />}
       {inbounds.data ? (
         <div className="panel flush">
           <Table<Inbound>
@@ -175,7 +195,8 @@ export function Inbounds() {
       )}
       {editing && (
         <InboundForm
-          inbound={editing === 'new' ? undefined : editing}
+          inbound={'id' in editing ? editing : undefined}
+          start={editing}
           onClose={(moved) => {
             setEditing(undefined)
             if (moved) setTesting({ inbound: moved, fresh: true })
@@ -184,6 +205,34 @@ export function Inbounds() {
       )}
       {testing && <ReachTest {...testing} onClose={() => setTesting(undefined)} />}
     </Page>
+  )
+}
+
+/** Offers Hysteria2 to servers that do not have it. */
+function AddHysteria({ nodes, onAdd }: { nodes: Node[]; onAdd: (nodeId: number) => void }) {
+  return (
+    <Alert
+      type="info"
+      showIcon
+      style={{ marginBottom: 16 }}
+      title={t('Without Hysteria2 so far: {names}', { names: nodes.map((n) => n.name).join(', ') })}
+      description={
+        <>
+          <p style={{ margin: '0 0 8px' }}>
+            {t(
+              'It runs over UDP beside VLESS and is often faster on bad lines. Customers get it with the next update of their subscription. Afterwards, run “Install again” for the server once: that opens the UDP port in its firewall.',
+            )}
+          </p>
+          <Space wrap>
+            {nodes.map((n) => (
+              <Button key={n.id} size="small" onClick={() => onAdd(n.id)}>
+                {t('Add it to {name}', { name: n.name })}
+              </Button>
+            ))}
+          </Space>
+        </>
+      }
+    />
   )
 }
 
@@ -223,6 +272,7 @@ function ReachTest(props: { inbound: Inbound; fresh: boolean; onClose: () => voi
 function toInput(i: Inbound) {
   return {
     node_id: i.node_id,
+    protocol: i.protocol,
     remark: i.remark,
     enabled: i.enabled,
     listen: i.listen,
@@ -233,6 +283,7 @@ function toInput(i: Inbound) {
     short_ids: i.short_ids,
     fingerprint: i.fingerprint,
     flow: i.flow,
+    obfs: i.obfs,
     public_host: i.public_host,
     public_port: i.public_port,
   }
@@ -240,13 +291,31 @@ function toInput(i: Inbound) {
 
 type Fields = ReturnType<typeof toInput>
 
+/** Letters and digits that nobody mixes up when typing them. */
+function randomPassword(): string {
+  const letters = 'abcdefghjkmnpqrstuvwxyz23456789'
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => letters[n % letters.length]).join('')
+}
+
 /** Closes with the inbound if customers now have to reach it at another place than before. */
-function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?: Inbound) => void }) {
+function InboundForm(props: {
+  inbound?: Inbound
+  /** What a new one starts with. */
+  start: { node_id?: number; protocol?: Protocol }
+  onClose: (moved?: Inbound) => void
+}) {
+  const { inbound, start, onClose } = props
   const nodes = useNodes()
   const [form] = Form.useForm<Fields>()
   const action = useAction(form)
   const nodeId = Form.useWatch('node_id', form) ?? 0
   const key = Form.useWatch('private_key', form)
+  const protocol = Form.useWatch('protocol', form) ?? inbound?.protocol ?? start.protocol ?? 'vless'
+  const vless = protocol === 'vless'
+  // Whoever has VLESS on the same server probably wants a new Hysteria2 inbound as well.
+  const all = useInbounds().data ?? []
+  const beside = inbound || vless ? [] : all.filter((i) => i.node_id === nodeId && i.protocol === 'vless')
+  const [share, setShare] = useState(true)
 
   async function save() {
     if (!(await action.fields())) return
@@ -257,6 +326,7 @@ function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?
       listen: fields.listen ?? '',
       dest: fields.dest ?? '',
       private_key: fields.private_key?.trim() ?? '',
+      obfs: fields.obfs?.trim() ?? '',
       public_host: fields.public_host?.trim() ?? '',
       public_port: fields.public_port ?? null,
     }
@@ -268,7 +338,7 @@ function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?
     const done = await action.run(async () => {
       saved = await (inbound
         ? api.put<Inbound>(`inbounds/${inbound.id}`, input)
-        : api.post<Inbound>('inbounds', input))
+        : api.post<Inbound>('inbounds', { ...input, like: share ? beside.map((i) => i.id) : [] }))
     }, t('Saved'))
     if (!done || !saved) return
     const online = nodes.data?.some((n) => n.id === saved?.node_id && n.state === 'online')
@@ -293,7 +363,8 @@ function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?
           inbound
             ? { ...toInput(inbound), dest: inbound.dest.replace(/:443$/, '') }
             : {
-                node_id: nodes.data?.[0]?.id,
+                node_id: start.node_id ?? nodes.data?.[0]?.id,
+                protocol: start.protocol ?? 'vless',
                 enabled: true,
                 port: 443,
                 server_names: [],
@@ -317,6 +388,16 @@ function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?
             <InputNumber min={1} max={65535} precision={0} controls={false} style={{ width: 110 }} />
           </Form.Item>
         </div>
+        {!inbound && (
+          <Form.Item name="protocol" label={t('Protocol')}>
+            <Segmented
+              options={[
+                { value: 'vless', label: `${PROTOCOLS.vless} (TCP + REALITY)` },
+                { value: 'hysteria2', label: `${PROTOCOLS.hysteria2} (UDP)` },
+              ]}
+            />
+          </Form.Item>
+        )}
         <Form.Item
           name="remark"
           label={t('Name for customers')}
@@ -324,10 +405,47 @@ function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?
         >
           <Input maxLength={64} />
         </Form.Item>
-        <DestinationField nodeId={nodeId} />
+        {vless ? (
+          <DestinationField nodeId={nodeId} />
+        ) : (
+          <>
+            <Form.Item
+              name="dest"
+              label={t('Disguise as the site')}
+              extra={t('Whoever probes the port sees this site. Empty means {name}.', { name: DEFAULT_DEST })}
+            >
+              <Input spellCheck={false} placeholder={DEFAULT_DEST} />
+            </Form.Item>
+            <Form.Item
+              name="obfs"
+              label={t('Obfuscation password')}
+              extra={t(
+                'Usually not needed. With one, packets look like noise (Salamander): for networks that slow down or block this kind of traffic. Everyone gets new links with it.',
+              )}
+            >
+              <Obfuscation />
+            </Form.Item>
+          </>
+        )}
         {inbound && (
           <Hint>
-            {t('Changes to port, destination or keys reach customers with the next update of their subscription.')}
+            {t(
+              'The port, the site and the keys are part of the links. After a change, subscriptions follow with their next update; single links and QR codes have to be handed out again.',
+            )}
+          </Hint>
+        )}
+        {beside.length > 0 && (
+          <Form.Item extra={t('Otherwise only plans and customers with all servers get it.')}>
+            <Checkbox checked={share} onChange={(event) => setShare(event.target.checked)}>
+              {t('Give it to everyone who has VLESS on this server')}
+            </Checkbox>
+          </Form.Item>
+        )}
+        {!inbound && !vless && (
+          <Hint>
+            {t(
+              'The UDP port has to be open in the firewall. After saving, the panel tests it from outside and tells you what to do.',
+            )}
           </Hint>
         )}
         <Collapse
@@ -339,47 +457,7 @@ function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?
               label: t('More'),
               children: (
                 <>
-                  <Form.Item
-                    name="server_names"
-                    label={t('Server names (SNI)')}
-                    extra={t('Empty means the name of the destination site.')}
-                  >
-                    <Select mode="tags" open={false} suffix={null} tokenSeparators={[',', ' ']} />
-                  </Form.Item>
-                  <Form.Item
-                    name="private_key"
-                    label={t('Private key')}
-                    extra={
-                      inbound && key === inbound.private_key
-                        ? `${t('Public key')}: ${inbound.public_key}`
-                        : t('Empty means a new key.')
-                    }
-                  >
-                    <Input.Password autoComplete="off" />
-                  </Form.Item>
-                  <Form.Item name="short_ids" label={t('Short ids')} extra={t('Empty means a new one.')}>
-                    <Select mode="tags" open={false} suffix={null} tokenSeparators={[',', ' ']} />
-                  </Form.Item>
-                  <div className="row" style={{ alignItems: 'flex-start' }}>
-                    <Form.Item name="flow" label={t('Flow')} className="grow">
-                      <Select
-                        options={[
-                          { value: 'xtls-rprx-vision', label: 'xtls-rprx-vision' },
-                          { value: '', label: t('None') },
-                        ]}
-                      />
-                    </Form.Item>
-                    <Form.Item
-                      name="fingerprint"
-                      label={t('Fingerprint')}
-                      className="grow"
-                      tooltip={t(
-                        'Which browser the apps of customers imitate. Chrome works with the most apps; the others need recent ones.',
-                      )}
-                    >
-                      <Select options={['chrome', 'firefox', 'safari', 'random'].map((value) => ({ value }))} />
-                    </Form.Item>
-                  </div>
+                  {vless && <VlessDetails inbound={inbound} ownKey={!!inbound && key === inbound.private_key} />}
                   <Form.Item
                     name="public_host"
                     label={t('Address for customers')}
@@ -413,5 +491,66 @@ function InboundForm({ inbound, onClose }: { inbound?: Inbound; onClose: (moved?
         )}
       </Form>
     </Sheet>
+  )
+}
+
+function Obfuscation(props: { id?: string; value?: string; onChange?: (value: string) => void }) {
+  return (
+    <Space.Compact block>
+      <Input
+        id={props.id}
+        value={props.value}
+        onChange={(event) => props.onChange?.(event.target.value)}
+        placeholder={t('None')}
+        spellCheck={false}
+        allowClear
+      />
+      <Button onClick={() => props.onChange?.(randomPassword())}>{t('Create one')}</Button>
+    </Space.Compact>
+  )
+}
+
+/** What only VLESS with REALITY has. */
+function VlessDetails({ inbound, ownKey }: { inbound?: Inbound; ownKey: boolean }) {
+  return (
+    <>
+      <Form.Item
+        name="server_names"
+        label={t('Server names (SNI)')}
+        extra={t('Empty means the name of the destination site.')}
+      >
+        <Select mode="tags" open={false} suffix={null} tokenSeparators={[',', ' ']} />
+      </Form.Item>
+      <Form.Item
+        name="private_key"
+        label={t('Private key')}
+        extra={ownKey ? `${t('Public key')}: ${inbound?.public_key}` : t('Empty means a new key.')}
+      >
+        <Input.Password autoComplete="off" />
+      </Form.Item>
+      <Form.Item name="short_ids" label={t('Short ids')} extra={t('Empty means a new one.')}>
+        <Select mode="tags" open={false} suffix={null} tokenSeparators={[',', ' ']} />
+      </Form.Item>
+      <div className="row" style={{ alignItems: 'flex-start' }}>
+        <Form.Item name="flow" label={t('Flow')} className="grow">
+          <Select
+            options={[
+              { value: 'xtls-rprx-vision', label: 'xtls-rprx-vision' },
+              { value: '', label: t('None') },
+            ]}
+          />
+        </Form.Item>
+        <Form.Item
+          name="fingerprint"
+          label={t('Fingerprint')}
+          className="grow"
+          tooltip={t(
+            'Which browser the apps of customers imitate. Chrome works with the most apps; the others need recent ones.',
+          )}
+        >
+          <Select options={['chrome', 'firefox', 'safari', 'random'].map((value) => ({ value }))} />
+        </Form.Item>
+      </div>
+    </>
   )
 }

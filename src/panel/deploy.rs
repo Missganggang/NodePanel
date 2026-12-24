@@ -145,7 +145,8 @@ async fn install(app: &Arc<App>, job: &Job, login: Login) -> ApiResult<()> {
     job.say(format!("Connecting to {}:{}", login.host.trim(), login.port));
     let (ssh, identity) = Ssh::connect(&login).await?;
     job.say(format!("Connected. The server's key is {identity}"));
-    if known.is_some_and(|k| k != identity) && !login.accept_new_identity {
+    if known.is_some_and(|k| is_stranger(&k, &login.host, &identity)) && !login.accept_new_identity
+    {
         return Err(bad(
             "ssh_identity",
             "This server identifies itself with a different key than last time. That is normal \
@@ -153,7 +154,7 @@ async fn install(app: &Arc<App>, job: &Job, login: Login) -> ApiResult<()> {
         ));
     }
     ssh.sign_in(&login).await?;
-    let key = identity.clone();
+    let key = format!("{} {identity}", login.host.trim());
     app.db
         .call(move |db| {
             db.execute("UPDATE nodes SET ssh_host_key = ?2 WHERE id = ?1", params![node_id, key])?;
@@ -193,6 +194,15 @@ async fn install(app: &Arc<App>, job: &Job, login: Login) -> ApiResult<()> {
     let _ = ssh.run(&format!("rm -rf '{dir}'"), b"", |_| {}).await;
     ssh.close().await;
     result
+}
+
+/// Whether another machine than the last time answers at the same address. What is remembered is
+/// the address and the key; the first version of the panel only noted the key.
+fn is_stranger(remembered: &str, host: &str, identity: &str) -> bool {
+    match remembered.split_once(' ') {
+        Some((before, key)) => before == host.trim() && key != identity,
+        None => remembered != identity,
+    }
 }
 
 /// Names a running system: its kernel since the last start, and its installation, because
@@ -258,7 +268,7 @@ async fn install_from(
         return Err(bad("ssh_copy", "Copying the agent failed. Is the disk full?"));
     }
     let node_id = job.node_id;
-    let (token, _) = app.db.call(move |db| Ok(nodes::new_join_token(db, node_id, now())?)).await?;
+    let token = app.db.call(move |db| Ok(nodes::install_token(db, node_id, false)?)).await?;
     let script = nodes::install_script(app, &token, login.bbr, server.is_this_one).await?;
     if ssh.run(&format!("cat > '{dir}/install.sh'"), script.as_bytes(), |_| {}).await? != 0 {
         return Err(bad("ssh_copy", "Copying the installer failed. Is the disk full?"));
@@ -426,5 +436,19 @@ impl Ssh {
 
     async fn close(&self) {
         let _ = self.session.lock().await.disconnect(Disconnect::ByApplication, "", "en").await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_machine_is_no_reason_to_worry_unless_it_answers_at_the_old_address() {
+        let known = "203.0.113.5 SHA256:one";
+        assert!(!is_stranger(known, "203.0.113.5", "SHA256:one"));
+        assert!(is_stranger(known, " 203.0.113.5", "SHA256:two"));
+        assert!(!is_stranger(known, "198.51.100.7", "SHA256:two"));
+        assert!(is_stranger("SHA256:one", "203.0.113.5", "SHA256:two"));
     }
 }

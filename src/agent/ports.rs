@@ -5,10 +5,11 @@
 //! there, and none of them could connect if its Xray came back and found the port gone.
 
 use super::core::write_private;
+use crate::shared::InboundSpec;
 use std::{
     collections::BTreeMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -23,13 +24,16 @@ pub struct Ports {
     units: PathBuf,
     /// Ports another program held, and when that was last seen. Kept across restarts, so after a
     /// reboot it does not matter who starts first.
-    taken: BTreeMap<u16, Instant>,
+    taken: BTreeMap<Port, Instant>,
 }
+
+/// UDP or not, and the number. The same number can belong to two programs.
+type Port = (bool, u16);
 
 impl Ports {
     pub fn load(dir: &Path) -> Self {
         let file = dir.join(FILE);
-        let ports: Vec<u16> = std::fs::read(&file)
+        let ports: Vec<Port> = std::fs::read(&file)
             .ok()
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
@@ -38,9 +42,11 @@ impl Ports {
     }
 
     /// Why a listener cannot have its port now, asked before Xray tries to open it.
-    pub fn problem(&mut self, listen: &str, port: u16) -> Option<String> {
-        let in_use = format!("port {port} is already used by another program on this server");
-        match try_port(listen, port) {
+    pub fn problem(&mut self, spec: &InboundSpec) -> Option<String> {
+        let port = port_of(spec);
+        let name = format!("{}port {}", if spec.is_udp() { "UDP " } else { "" }, spec.port);
+        let in_use = format!("{name} is already used by another program on this server");
+        match try_port(&spec.listen, port) {
             Ok(()) => {
                 let pause = self.pause();
                 if self.taken.get(&port).is_some_and(|seen| seen.elapsed() < pause) {
@@ -58,15 +64,15 @@ impl Ports {
                 Some(in_use)
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                Some(format!("not allowed to open port {port}"))
+                Some(format!("not allowed to open {name}"))
             }
-            Err(e) => Some(format!("cannot open port {port}: {e}")),
+            Err(e) => Some(format!("cannot open {name}: {e}")),
         }
     }
 
-    /// Whether a port is with another program.
-    pub fn is_taken(&self, port: u16) -> bool {
-        self.taken.contains_key(&port)
+    /// Whether the port is with another program.
+    pub fn is_taken(&self, spec: &InboundSpec) -> bool {
+        self.taken.contains_key(&port_of(spec))
     }
 
     /// How long a port must have been free before it counts as given up. While 3x-ui is switched
@@ -77,20 +83,27 @@ impl Ports {
     }
 
     fn save(&self) {
-        let ports: Vec<u16> = self.taken.keys().copied().collect();
+        let ports: Vec<Port> = self.taken.keys().copied().collect();
         if let Err(e) = write_private(&self.file, &ports) {
             warn!("cannot remember the ports of other programs: {e:#}");
         }
     }
 }
 
+fn port_of(spec: &InboundSpec) -> Port {
+    (spec.is_udp(), spec.port)
+}
+
 /// Reserves the port for a moment without listening on it, which bothers nobody who opens it at
 /// the same time.
-fn try_port(listen: &str, port: u16) -> io::Result<()> {
+fn try_port(listen: &str, (udp, port): Port) -> io::Result<()> {
     let ip = match listen {
         "" => IpAddr::from(Ipv4Addr::UNSPECIFIED),
         address => address.parse().map_err(io::Error::other)?,
     };
+    if udp {
+        return UdpSocket::bind((ip, port)).map(drop);
+    }
     let socket = if ip.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
     // Old connections on the port do not matter. On Windows this would allow taking it by force.
     #[cfg(unix)]
@@ -101,9 +114,31 @@ fn try_port(listen: &str, port: u16) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::Protocol;
     use std::{fs, net::TcpListener};
 
     const HERE: &str = "127.0.0.1";
+
+    fn spec(port: u16, udp: bool) -> InboundSpec {
+        let text = String::new;
+        let protocol = if udp {
+            Protocol::Hysteria {
+                server_name: text(),
+                certificate: text(),
+                certificate_key: text(),
+                obfs: text(),
+            }
+        } else {
+            Protocol::Vless {
+                dest: text(),
+                server_names: vec![],
+                private_key: text(),
+                short_ids: vec![],
+                flow: text(),
+            }
+        };
+        InboundSpec { tag: "in-1".into(), listen: HERE.into(), port, users: vec![], protocol }
+    }
 
     fn empty_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("np-ports-{}", uuid::Uuid::new_v4()));
@@ -115,15 +150,15 @@ mod tests {
         Ports { units: dir.into(), ..Ports::load(dir) }
     }
 
-    fn let_pass(ports: &mut Ports, port: u16, seconds: u64) {
+    fn let_pass(ports: &mut Ports, spec: &InboundSpec, seconds: u64) {
         let seen = Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap();
-        ports.taken.insert(port, seen);
+        ports.taken.insert(port_of(spec), seen);
     }
 
-    fn other_program() -> (TcpListener, u16) {
+    fn other_program() -> (TcpListener, InboundSpec) {
         let listener = TcpListener::bind((HERE, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        (listener, port)
+        (listener, spec(port, false))
     }
 
     #[tokio::test]
@@ -133,34 +168,49 @@ mod tests {
         fs::create_dir(link.parent().unwrap()).unwrap();
         fs::write(&link, "").unwrap();
 
-        let (other, port) = other_program();
+        let (other, spec) = other_program();
         let mut ports = load(&dir);
-        assert!(ports.problem(HERE, port).unwrap().contains("already used by another program"));
-        assert!(ports.is_taken(port));
+        assert!(ports.problem(&spec).unwrap().contains("already used by another program"));
+        assert!(ports.is_taken(&spec));
         drop(other);
-        let_pass(&mut ports, port, 60);
-        assert!(ports.problem(HERE, port).is_some(), "it gets an update");
+        let_pass(&mut ports, &spec, 60);
+        assert!(ports.problem(&spec).is_some(), "it gets an update");
         let mut ports = load(&dir);
-        assert!(ports.problem(HERE, port).is_some(), "the agent came up first after a reboot");
+        assert!(ports.problem(&spec).is_some(), "the agent came up first after a reboot");
 
         fs::remove_file(&link).unwrap();
-        let_pass(&mut ports, port, 4);
-        assert_eq!(ports.problem(HERE, port), None);
-        assert!(!ports.is_taken(port) && !load(&dir).is_taken(port));
+        let_pass(&mut ports, &spec, 4);
+        assert_eq!(ports.problem(&spec), None);
+        assert!(!ports.is_taken(&spec) && !load(&dir).is_taken(&spec));
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
     async fn any_other_program_gets_a_moment_to_restart() {
         let dir = empty_dir();
-        let (other, port) = other_program();
+        let (other, spec) = other_program();
         let mut ports = load(&dir);
-        assert!(ports.problem(HERE, port).is_some());
+        assert!(ports.problem(&spec).is_some());
         drop(other);
-        assert!(ports.problem(HERE, port).is_some());
-        let_pass(&mut ports, port, 4);
-        assert_eq!(ports.problem(HERE, port), None);
-        assert_eq!(ports.problem(HERE, port), None, "a free port needs no wait");
+        assert!(ports.problem(&spec).is_some());
+        let_pass(&mut ports, &spec, 4);
+        assert_eq!(ports.problem(&spec), None);
+        assert_eq!(ports.problem(&spec), None, "a free port needs no wait");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_and_tcp_ports_of_the_same_number_have_nothing_to_do_with_each_other() {
+        let dir = empty_dir();
+        let mut ports = load(&dir);
+        let (_other, tcp) = other_program();
+        assert!(ports.problem(&tcp).unwrap().starts_with("port "));
+        assert_eq!(ports.problem(&spec(tcp.port, true)), None);
+
+        let other = UdpSocket::bind((HERE, 0)).unwrap();
+        let udp = spec(other.local_addr().unwrap().port(), true);
+        assert!(ports.problem(&udp).unwrap().starts_with("UDP port "));
+        assert!(load(&dir).is_taken(&udp) && !ports.is_taken(&spec(udp.port, false)));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -3,29 +3,32 @@
 use super::pb::xray::{
     app::{
         proxyman::command::{
-            AddInboundRequest, AddUserOperation, AlterInboundRequest, GetInboundUserRequest,
-            ListInboundsRequest, RemoveInboundRequest, RemoveUserOperation,
+            AddInboundRequest, AddOutboundRequest, AddUserOperation, AlterInboundRequest,
+            GetInboundUserRequest, ListInboundsRequest, ListOutboundsRequest, RemoveInboundRequest,
+            RemoveOutboundRequest, RemoveUserOperation,
             handler_service_client::HandlerServiceClient,
         },
         router::command::{
             AddRuleRequest, ListRuleRequest, routing_service_client::RoutingServiceClient,
         },
         stats::command::{
-            GetAllOnlineUsersRequest, GetStatsRequest, GetUsersStatsRequest, QueryStatsRequest,
-            SysStatsRequest, stats_service_client::StatsServiceClient,
+            GetUsersStatsRequest, QueryStatsRequest, SysStatsRequest,
+            stats_service_client::StatsServiceClient,
         },
     },
     common::{protocol::User, serial::TypedMessage},
-    core::InboundHandlerConfig,
-    proxy::vless::Account,
+    core::{InboundHandlerConfig, OutboundHandlerConfig},
+    proxy::{hysteria, vless},
 };
-use crate::shared::{OnlineUser, UserSpec};
+use crate::shared::{OnlineUser, Protocol, UserSpec};
 use anyhow::{Context, Result};
 use prost::Message;
 use std::{collections::HashMap, time::Duration};
 use tonic::transport::{Channel, Endpoint};
 
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const VLESS_ACCOUNT: &str = "xray.proxy.vless.Account";
+const HYSTERIA_ACCOUNT: &str = "xray.proxy.hysteria.account.Account";
 
 /// Where Xray's API listens. On Linux this is a socket file only the agent can open, so neither
 /// other local users nor traffic passing through the proxy can reach it.
@@ -142,25 +145,36 @@ impl XrayApi {
             .into_iter()
             .map(|u| {
                 let account = u.account.context("user without an account")?;
-                Ok(UserSpec { key: u.email, uuid: Account::decode(account.value.as_slice())?.id })
+                let data = account.value.as_slice();
+                let uuid = match account.r#type.as_str() {
+                    HYSTERIA_ACCOUNT => hysteria::account::Account::decode(data)?.auth,
+                    _ => vless::Account::decode(data)?.id,
+                };
+                Ok(UserSpec { key: u.email, uuid })
             })
             .collect()
     }
 
-    pub async fn add_user(&self, tag: &str, user: &UserSpec, flow: &str) -> Result<()> {
-        let account =
-            Account { id: user.uuid.clone(), flow: flow.into(), encryption: "none".into() };
+    pub async fn add_user(&self, tag: &str, user: &UserSpec, protocol: &Protocol) -> Result<()> {
+        let account = match protocol {
+            Protocol::Vless { flow, .. } => typed(
+                VLESS_ACCOUNT,
+                &vless::Account {
+                    id: user.uuid.clone(),
+                    flow: flow.clone(),
+                    encryption: "none".into(),
+                },
+            ),
+            Protocol::Hysteria { .. } => {
+                typed(HYSTERIA_ACCOUNT, &hysteria::account::Account { auth: user.uuid.clone() })
+            }
+        };
+        let user_with_account = User { level: 0, email: user.key.clone(), account: Some(account) };
         self.alter(
             tag,
             typed(
                 "xray.app.proxyman.command.AddUserOperation",
-                &AddUserOperation {
-                    user: Some(User {
-                        level: 0,
-                        email: user.key.clone(),
-                        account: Some(typed("xray.proxy.vless.Account", &account)),
-                    }),
-                },
+                &AddUserOperation { user: Some(user_with_account) },
             ),
         )
         .await
@@ -187,6 +201,32 @@ impl XrayApi {
             .await
             .map_err(readable)?;
         Ok(())
+    }
+
+    pub async fn add_outbound(&self, outbound: OutboundHandlerConfig) -> Result<()> {
+        self.handler
+            .clone()
+            .add_outbound(AddOutboundRequest { outbound: Some(outbound) })
+            .await
+            .map_err(readable)
+            .context("adding an exit")?;
+        Ok(())
+    }
+
+    pub async fn remove_outbound(&self, tag: &str) -> Result<()> {
+        self.handler
+            .clone()
+            .remove_outbound(RemoveOutboundRequest { tag: tag.into() })
+            .await
+            .map_err(readable)
+            .with_context(|| format!("removing outbound {tag}"))?;
+        Ok(())
+    }
+
+    pub async fn outbound_tags(&self) -> Result<Vec<String>> {
+        let request = ListOutboundsRequest {};
+        let reply = self.handler.clone().list_outbounds(request).await.map_err(readable)?;
+        Ok(reply.into_inner().outbounds.into_iter().map(|o| o.tag).collect())
     }
 
     /// Swaps the complete rule set in one step, so there is never a moment without rules.
@@ -219,42 +259,16 @@ impl XrayApi {
 
     pub async fn online(&self) -> Result<Vec<OnlineUser>> {
         let request = GetUsersStatsRequest { include_traffic: false, reset: false };
-        let users = match self.stats.clone().get_users_stats(request).await {
-            Ok(reply) => reply.into_inner().users,
-            // Versions before 26.5 answer one customer at a time.
-            Err(e) if e.code() == tonic::Code::Unimplemented => {
-                return self.online_one_by_one().await;
-            }
-            Err(e) => return Err(readable(e)),
-        };
-        Ok(users
+        let reply = self.stats.clone().get_users_stats(request).await.map_err(readable)?;
+        // IPv6 addresses arrive in brackets.
+        let plain = |ip: &str| ip.trim_matches(['[', ']']).to_string();
+        Ok(reply
+            .into_inner()
+            .users
             .into_iter()
-            .map(|u| online_user(u.email, u.ips.into_iter().map(|i| i.ip)))
+            .map(|u| OnlineUser { key: u.email, ips: u.ips.iter().map(|i| plain(&i.ip)).collect() })
             .collect())
     }
-
-    async fn online_one_by_one(&self) -> Result<Vec<OnlineUser>> {
-        let mut stats = self.stats.clone();
-        let request = GetAllOnlineUsersRequest {};
-        let names = stats.get_all_online_users(request).await.map_err(readable)?.into_inner().users;
-        let mut online = vec![];
-        for name in names {
-            // user>>>u12>>>online
-            let Some(key) = name.split(">>>").nth(1).map(str::to_owned) else { continue };
-            // Whoever left in the meantime is not online.
-            if let Ok(reply) =
-                stats.get_stats_online_ip_list(GetStatsRequest { name, reset: false }).await
-            {
-                online.push(online_user(key, reply.into_inner().ips.into_keys()));
-            }
-        }
-        Ok(online)
-    }
-}
-
-fn online_user(key: String, ips: impl Iterator<Item = String>) -> OnlineUser {
-    // IPv6 addresses arrive in brackets.
-    OnlineUser { key, ips: ips.map(|ip| ip.trim_matches(['[', ']']).to_string()).collect() }
 }
 
 fn typed(name: &str, message: &impl Message) -> TypedMessage {

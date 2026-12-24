@@ -1,6 +1,6 @@
 import { CheckCircleOutlined, WarningOutlined } from '@ant-design/icons'
 import { useQuery } from '@tanstack/react-query'
-import { Alert, AutoComplete, Form, Input, InputNumber, Radio, Select, Tag } from 'antd'
+import { Alert, AutoComplete, Checkbox, Form, Input, InputNumber, Radio, Select, Tag } from 'antd'
 import { api } from '../../api'
 import { CopyField, Hint, Waiting, useNodes } from '../../components/ui'
 import { date } from '../../format'
@@ -72,8 +72,24 @@ export function General() {
           <Input spellCheck={false} />
         </Form.Item>
       </Group>
+      <Group title={t('Traffic')} settings={s} initial={{ count_mode: s.count_mode }}>
+        <Form.Item
+          name="count_mode"
+          label={t('What counts towards the limit of a customer')}
+          extra={t('Applies to traffic from now on. A plan or a customer can have a rule of their own.')}
+        >
+          <Radio.Group
+            style={{ display: 'grid', gap: 10 }}
+            options={[
+              { value: 'both', label: t('Upload + download (recommended)') },
+              { value: 'down', label: t('Download only: what the customer receives') },
+              { value: 'up', label: t('Upload only: what the customer sends') },
+            ]}
+          />
+        </Form.Item>
+      </Group>
       <Address settings={s} />
-      <XrayVersion settings={s} />
+      <Programs settings={s} />
     </div>
   )
 }
@@ -200,7 +216,7 @@ function Address({ settings: s }: { settings: PanelSettings }) {
   )
 }
 
-function XrayVersion({ settings: s }: { settings: PanelSettings }) {
+function Programs({ settings: s }: { settings: PanelSettings }) {
   const versions = useQuery({
     queryKey: ['xray-versions'],
     queryFn: () =>
@@ -213,21 +229,21 @@ function XrayVersion({ settings: s }: { settings: PanelSettings }) {
   const tested = versions.data?.tested
   return (
     <Group
-      title="Xray"
+      title={t('Programs on the servers')}
       settings={s}
-      initial={{ xray_version: s.xray_version }}
-      convert={({ xray_version }) => ({ xray_version: xray_version.trim().replace(/^v/, '') })}
+      initial={{ xray_version: s.xray_version, update_agents: s.update_agents }}
+      convert={(fields) => ({ ...fields, xray_version: fields.xray_version.trim().replace(/^v/, '') })}
     >
       <Form.Item
         name="xray_version"
-        label={t('Version on all servers')}
+        label={t('Version of Xray')}
         extra={
           <>
             {versions.error
               ? versions.error.message
               : t('Servers switch within a minute; connections drop for a few seconds. If a version cannot be downloaded or does not start, the old one goes on.')}{' '}
             {t(
-              'Since version 26.9.9 Xray refuses outdated apps: they need Xray 25.6.8, mihomo 1.19.10 or sing-box 1.14.5 inside, or later. If customers cannot update, use 26.3.27. It has to restart, which interrupts everyone for a few seconds, whenever a customer who is online gets cut off.',
+              'Outdated apps are refused: they need Xray 25.6.8, mihomo 1.19.10 or sing-box 1.14.5 inside, or later.',
             )}
           </>
         }
@@ -247,6 +263,15 @@ function XrayVersion({ settings: s }: { settings: PanelSettings }) {
             ),
           }))}
         />
+      </Form.Item>
+      <Form.Item
+        name="update_agents"
+        valuePropName="checked"
+        extra={t(
+          'One server after the other, as long as the last one has come back. Connections are interrupted for a few seconds.',
+        )}
+      >
+        <Checkbox>{t('Update the agents on the servers together with the panel')}</Checkbox>
       </Form.Item>
     </Group>
   )

@@ -5,7 +5,7 @@ import { type ReactNode, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { type Customer, type Status, type Traffic, type UsagePoint, api, query } from '../api'
 import { Bars, TrafficChart } from '../components/charts'
-import { Ends, Meter, NodeState, Page, Panel, Waiting, useNodes } from '../components/ui'
+import { Ends, Meter, NodeState, Page, Panel, Waiting, useExitFigures, useNodes } from '../components/ui'
 import { bytes, money } from '../format'
 import { t } from '../i18n'
 import { RenewModal } from './Renew'
@@ -63,6 +63,7 @@ export function Overview() {
     placeholderData: keepPreviousData,
     refetchInterval: 60_000,
   })
+  const exits = useExitFigures().data
   const figures = overview.data
   if (!figures) {
     return (
@@ -92,6 +93,14 @@ export function Overview() {
             value={`${up} / ${ready.length}`}
             note={up < ready.length ? t('Not all are connected') : ready.length > 0 && t('All are connected')}
           />
+          {!!exits?.total && (
+            <Tile
+              to="/exits"
+              label={t('Free exit IPs')}
+              value={`${exits.free} / ${exits.total}`}
+              note={exits.trouble > 0 ? t('{n} in use {n|has|have} a problem', { n: exits.trouble }) : t('Those in use work')}
+            />
+          )}
           <Tile
             to="/"
             label={t('Traffic today')}

@@ -5,7 +5,6 @@ import {
   KeyOutlined,
   MoreOutlined,
   PoweroffOutlined,
-  QrcodeOutlined,
   RedoOutlined,
 } from '@ant-design/icons'
 import { useQuery } from '@tanstack/react-query'
@@ -21,13 +20,14 @@ import {
   Input,
   InputNumber,
   Modal,
-  Popover,
   Tooltip,
 } from 'antd'
 import { useState } from 'react'
 import { useMe } from '../App'
 import { type CustomerDetail, api } from '../api'
+import { AddressLines } from '../components/Addresses'
 import { TrafficChart } from '../components/charts'
+import { ExitState } from '../components/exits'
 import {
   Ago,
   CopyButton,
@@ -39,8 +39,10 @@ import {
   Qr,
   Usage,
   Waiting,
+  countModeName,
   resetOptions,
   useAction,
+  useExits,
   useInbounds,
   useNodes,
 } from '../components/ui'
@@ -80,6 +82,7 @@ function Detail({ customer: c, ...props }: { customer: CustomerDetail; groups: s
   const action = useAction()
   const nodes = useNodes()
   const inbounds = useInbounds()
+  const exits = useExits()
   const [editing, setEditing] = useState(false)
   const [renewing, setRenewing] = useState(false)
   const [paying, setPaying] = useState(false)
@@ -185,28 +188,12 @@ function Detail({ customer: c, ...props }: { customer: CustomerDetail; groups: s
           <Collapse
             ghost
             style={{ marginTop: 12 }}
+            defaultActiveKey={c.links.length <= 6 ? ['links'] : []}
             items={[
               {
                 key: 'links',
                 label: t('Single links ({n})', { n: c.links.length }),
-                children: (
-                  <div className="lines">
-                    {c.links.map((link) => (
-                      <div key={link.inbound_id}>
-                        <span className="grow cut">
-                          {link.name}{' '}
-                          <span className="soft small">
-                            {link.host}:{link.port}
-                          </span>
-                        </span>
-                        <Popover content={<Qr text={link.url} size={240} />} trigger="click" placement="left">
-                          <Button type="text" icon={<QrcodeOutlined />} aria-label={t('QR code')} />
-                        </Popover>
-                        <CopyButton text={link.url} />
-                      </div>
-                    ))}
-                  </div>
-                ),
+                children: <AddressLines links={c.links} />,
               },
             ]}
           />
@@ -218,6 +205,7 @@ function Detail({ customer: c, ...props }: { customer: CustomerDetail; groups: s
           <dt>{t('Traffic')}</dt>
           <dd>
             <Usage customer={c} />
+            {c.count_mode && <div className="soft small">{countModeName(c.count_mode)}</div>}
           </dd>
           <dt>{t('Ends')}</dt>
           <dd>
@@ -236,6 +224,22 @@ function Detail({ customer: c, ...props }: { customer: CustomerDetail; groups: s
           <dd>{c.plan_name ?? '–'}</dd>
           <dt>{t('Servers')}</dt>
           <dd>{access || '–'}</dd>
+          {c.lines.length > 0 && (
+            <>
+              <dt>{t('Exit IPs')}</dt>
+              <dd style={{ display: 'grid', gap: 4 }}>
+                {c.lines.map((line) => {
+                  const exit = exits.data?.find((e) => e.id === line.exit_id)
+                  return (
+                    <div key={line.slot} className="row">
+                      {line.exit_id === null ? t('The server’s own address') : (exit?.title ?? '…')}
+                      {exit && exit.state !== 'works' && <ExitState exit={exit} />}
+                    </div>
+                  )
+                })}
+              </dd>
+            </>
+          )}
           {c.group_name && (
             <>
               <dt>{t('Group')}</dt>
@@ -343,7 +347,7 @@ function Detail({ customer: c, ...props }: { customer: CustomerDetail; groups: s
         </div>
       </Panel>
 
-      <CustomerForm customer={c} groups={props.groups} open={editing} onClose={() => setEditing(false)} />
+      {editing && <CustomerForm customer={c} groups={props.groups} onClose={() => setEditing(false)} />}
       {renewing && <RenewModal customers={[c]} onClose={() => setRenewing(false)} />}
       {paying && <PaymentModal customer={c} onClose={() => setPaying(false)} />}
       {rotating && <RotateModal customer={c} onClose={() => setRotating(false)} />}

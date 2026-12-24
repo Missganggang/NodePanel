@@ -37,6 +37,9 @@ export function t(text: Text, values: Record<string, string | number> = {}): str
 
 export function translateError(code: string, message: string): string {
   if (locale.language !== 'zh') return message
+  // With many at once, the message starts with the one it is about, as in "Anna: A customer with …".
+  const [, who, problem = ''] = /^(.+): (.+)$/.exec(message) ?? []
+  if (errorsByText[problem]) return `${who}：${errorsByText[problem]}`
   const pattern = errorsByText[message] ?? errorsByCode[code]
   return pattern ? fill(pattern, { message }) : message
 }

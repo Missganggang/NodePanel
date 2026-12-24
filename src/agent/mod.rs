@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod core;
+pub mod exits;
 pub mod install;
 mod ports;
 mod system;
@@ -16,6 +17,7 @@ use crate::{
         PanelAddress, REPORT_INTERVAL_SECS, Report, Traffic, TrafficBatch,
     },
     target,
+    util::hash_token,
     xray::api::ApiAddr,
 };
 use anyhow::{Context, Result, bail};
@@ -50,13 +52,15 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Trades a one-time install token for this node's permanent secret.
+/// Trades the token in the install command for a secret of this machine's own.
 pub async fn join(dir: &Path, url: &str, token: &str, pin: Option<String>) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let url = url.trim_end_matches('/').to_string();
     let pins: Vec<String> = pin.into_iter().collect();
+    let before: Option<AgentConfig> = read_json(&config_path(dir));
     let request = EnrollRequest {
         token: token.into(),
+        before: before.map(|c| hash_token(&c.secret)),
         hostname: hostname(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
@@ -304,6 +308,9 @@ impl Agent {
                 Ok(json!(self.view.find_logs(lines.min(1000), &find, &users)))
             }
             Action::CheckTarget { host } => Ok(serde_json::to_value(target::check(&host).await)?),
+            Action::CheckExits { exits, complete } => {
+                Ok(serde_json::to_value(exits::check(exits, complete).await?)?)
+            }
             Action::UpgradeAgent { sha256 } => {
                 let binary = self.panel.agent_binary(&sha256).await?;
                 *self.updated.lock().unwrap() = Some(replace_self(&binary)?);
@@ -382,6 +389,8 @@ struct Outbox {
     in_flight: Option<TrafficBatch>,
     users: HashMap<String, (u64, u64)>,
     inbounds: HashMap<String, (u64, u64)>,
+    #[serde(default)]
+    exits: HashMap<String, (u64, u64)>,
 }
 
 impl Outbox {
@@ -401,10 +410,12 @@ impl Outbox {
         };
         merge(&mut self.users, collected.users);
         merge(&mut self.inbounds, collected.inbounds);
+        merge(&mut self.exits, collected.exits);
     }
 
     fn next_batch(&mut self) -> Option<TrafficBatch> {
-        if self.in_flight.is_none() && !(self.users.is_empty() && self.inbounds.is_empty()) {
+        let nothing = [&self.users, &self.inbounds, &self.exits].iter().all(|map| map.is_empty());
+        if self.in_flight.is_none() && !nothing {
             let drain = |map: &mut HashMap<String, (u64, u64)>| {
                 map.drain().map(|(key, (up, down))| Traffic { key, up, down }).collect()
             };
@@ -412,6 +423,7 @@ impl Outbox {
                 id: uuid::Uuid::new_v4().to_string(),
                 users: drain(&mut self.users),
                 inbounds: drain(&mut self.inbounds),
+                exits: drain(&mut self.exits),
             });
         }
         self.in_flight.clone()
@@ -434,7 +446,8 @@ mod tests {
     use super::*;
 
     fn traffic(key: &str, up: u64, down: u64) -> Collected {
-        Collected { users: vec![Traffic { key: key.into(), up, down }], inbounds: vec![] }
+        let users = vec![Traffic { key: key.into(), up, down }];
+        Collected { users, ..Default::default() }
     }
 
     #[test]

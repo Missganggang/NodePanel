@@ -3,13 +3,14 @@
 use super::{
     App, backup,
     customers::{self, Customer, DAY, MAY_CONNECT},
+    exits::checks::{self, News, Trouble},
     live::lock,
     nodes,
     settings::Settings,
     subscription::size,
     traffic::Depleted,
 };
-use crate::util::now;
+use crate::{agent::exits::in_chinese, util::now};
 use anyhow::{Result, anyhow};
 use chrono::DateTime;
 use rusqlite::{Connection, named_params, params};
@@ -375,6 +376,69 @@ async fn status(app: &App) -> Result<String> {
         );
     }
     Ok(out)
+}
+
+/// The first few of a list that may be long.
+fn some(settings: &Settings, list: &[String], most: usize, between: &str) -> String {
+    let mut text = list.iter().take(most).cloned().collect::<Vec<_>>().join(between);
+    if list.len() > most {
+        let more = list.len() - most;
+        text += between;
+        text += &if settings.chinese() {
+            format!("…… 另有 {more} 个")
+        } else {
+            format!("… and {more} more")
+        };
+    }
+    text
+}
+
+/// Exits that stopped working, or work again.
+pub fn exits_changed(app: &App, news: &News) {
+    let settings = app.settings();
+    if !news.broken.is_empty() {
+        let one = |t: &Trouble| {
+            let chinese = if settings.chinese() { in_chinese(&t.error) } else { None };
+            let error = chinese.unwrap_or(&t.error);
+            format!(
+                "{} ({})\n   {error}\n   👤 {}",
+                t.title,
+                some(&settings, &t.nodes, 3, ", "),
+                some(&settings, &t.customers, 5, ", "),
+            )
+        };
+        let list: Vec<String> = news.broken.iter().map(one).collect();
+        let head = settings.t("Exit IPs that do not work:", "以下落地 IP 无法使用：");
+        app.notify(format!("🔴 {head}\n\n{}", some(&settings, &list, 15, "\n\n")));
+    }
+    if !news.works_again.is_empty() {
+        let head = settings.t("Exit IPs that work again:", "以下落地 IP 已恢复：");
+        app.notify(format!("🟢 {head}\n{}", some(&settings, &news.works_again, 40, "\n")));
+    }
+}
+
+/// Days before the rental of an exit ends.
+const EXIT_NOTICE: i64 = 3;
+
+/// Tells once about every exit whose rental ends soon: its customers would lose their way out.
+pub async fn exits_ending(app: &App) -> Result<()> {
+    let list = app.db.call(|db| checks::ending(db, now(), EXIT_NOTICE)).await?;
+    if list.is_empty() {
+        return Ok(());
+    }
+    let settings = app.settings();
+    let one = |(title, at, customers): &(String, i64, i64)| {
+        let day = &date(&settings, *at)[..10];
+        if settings.chinese() {
+            format!("{title} – {day}，{customers} 个客户")
+        } else {
+            format!("{title} – {day}, customers: {customers}")
+        }
+    };
+    let lines: Vec<String> = list.iter().map(one).collect();
+    let head = settings.t("Exit IPs that end soon:", "以下落地 IP 即将到期：");
+    app.notify(format!("📅 {head}\n{}", some(&settings, &lines, 40, "\n")));
+    Ok(())
 }
 
 /// Told as soon as someone has used up their traffic.

@@ -4,10 +4,6 @@
 syntax = "proto3";
 package xray.app.stats.command;
 
-message GetStatsRequest {
-  string name = 1;
-  bool reset = 2;
-}
 message Stat {
   string name = 1;
   int64 value = 2;
@@ -31,14 +27,6 @@ message SysStatsResponse {
   uint64 LiveObjects = 8;
   uint64 PauseTotalNs = 9;
   uint32 Uptime = 10;
-}
-message GetStatsOnlineIpListResponse {
-  string name = 1;
-  map<string, int64> ips = 2;
-}
-message GetAllOnlineUsersRequest {}
-message GetAllOnlineUsersResponse {
-  repeated string users = 1;
 }
 message OnlineIPEntry {
   string ip = 1;
@@ -64,7 +52,5 @@ message GetUsersStatsResponse {
 service StatsService {
   rpc QueryStats(QueryStatsRequest) returns (QueryStatsResponse) {}
   rpc GetSysStats(SysStatsRequest) returns (SysStatsResponse) {}
-  rpc GetStatsOnlineIpList(GetStatsRequest) returns (GetStatsOnlineIpListResponse) {}
-  rpc GetAllOnlineUsers(GetAllOnlineUsersRequest) returns (GetAllOnlineUsersResponse) {}
   rpc GetUsersStats(GetUsersStatsRequest) returns (GetUsersStatsResponse) {}
 }

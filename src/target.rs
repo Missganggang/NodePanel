@@ -9,6 +9,43 @@ use tokio::{net::TcpStream, time::Instant};
 
 pub const DEFAULT_DEST: &str = "www.apple.com:443";
 
+#[derive(Debug, Serialize)]
+pub struct Recommended {
+    pub host: &'static str,
+    /// Where it is at home: a site from the server's own region stands out least.
+    pub region: &'static str,
+}
+
+const fn site(region: &'static str, host: &'static str) -> Recommended {
+    Recommended { host, region }
+}
+
+/// Large sites that meet everything REALITY needs. With each of them a customer's connection was
+/// made through Xray in December 2026, and each could be opened from mainland China. None is
+/// behind Cloudflare: strangers would use the server as a way into its network.
+pub const RECOMMENDED: &[Recommended] = &[
+    site("world", "www.nvidia.com"),
+    site("world", "www.amd.com"),
+    site("world", "www.python.org"),
+    site("world", "www.debian.org"),
+    site("us", "www.tesla.com"),
+    site("us", "www.dell.com"),
+    site("us", "www.ucla.edu"),
+    site("jp", "www.nintendo.co.jp"),
+    site("jp", "www.sony.com"),
+    site("jp", "www.uniqlo.com"),
+    site("kr", "www.samsung.com"),
+    site("kr", "www.naver.com"),
+    site("kr", "www.lg.com"),
+    site("hk", "www.cathaypacific.com"),
+    site("hk", "www.hku.hk"),
+    site("tw", "www.asus.com"),
+    site("sg", "www.singaporeair.com"),
+    site("eu", "www.sap.com"),
+    site("eu", "www.siemens.com"),
+    site("eu", "www.tudelft.nl"),
+];
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TargetCheck {
     pub host: String,

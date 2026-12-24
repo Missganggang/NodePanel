@@ -1,27 +1,45 @@
 //! What a customer needs to connect, in the formats their apps understand.
 
-use super::{customers::HAS_ACCESS, settings::Settings};
-use anyhow::Result;
-use rusqlite::{Connection, named_params};
+use super::{
+    customers::HAS_ACCESS,
+    exits::{self, OpenLink},
+    inbounds::{self, Kind},
+    settings::Settings,
+};
+use crate::xray::keys;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, named_params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::fmt::Write;
+use uuid::Uuid;
 
-/// One server as one customer sees it.
+/// One way for one customer: into a server, and out of it by the server itself or by an exit.
 #[derive(Debug, Clone, Serialize)]
 pub struct Link {
     pub name: String,
     pub node_id: i64,
     pub inbound_id: i64,
+    pub protocol: Kind,
+    /// Which of the customer's links through this server; see [`exits`].
+    pub slot: i64,
+    pub exit_id: Option<i64>,
     pub host: String,
     pub port: u16,
-    pub uuid: String,
-    pub flow: String,
-    pub server_name: String,
-    pub fingerprint: String,
-    pub public_key: String,
-    pub short_id: String,
     pub url: String,
+    #[serde(skip)]
+    pub uuid: String,
+    #[serde(skip)]
+    pub site: String,
+    #[serde(skip)]
+    pub kind: Details,
+}
+
+/// What an app has to know for one of the protocols.
+#[derive(Debug, Clone)]
+pub enum Details {
+    Vless { flow: String, fingerprint: String, public_key: String, short_id: String },
+    Hysteria2 { certificate: String, obfs: String },
 }
 
 /// Percent-encodes everything that could mean something else inside a link.
@@ -44,18 +62,23 @@ impl Link {
             name: text,
             node_id: 0,
             inbound_id: 0,
+            protocol: Kind::Vless,
+            slot: 1,
+            exit_id: None,
             host: "127.0.0.1".into(),
             port: 1,
-            uuid: uuid::Uuid::nil().to_string(),
-            flow: String::new(),
-            server_name: "localhost".into(),
-            fingerprint: "chrome".into(),
-            // Apps refuse the whole list if a key is not 32 bytes long.
-            public_key: "A".repeat(43),
-            short_id: String::new(),
             url: String::new(),
+            uuid: Uuid::nil().to_string(),
+            site: "localhost".into(),
+            kind: Details::Vless {
+                flow: String::new(),
+                fingerprint: "chrome".into(),
+                // Apps refuse the whole list if a key is not 32 bytes long.
+                public_key: "A".repeat(43),
+                short_id: String::new(),
+            },
         };
-        link.url = link.vless();
+        link.url = link.address();
         link
     }
 
@@ -63,64 +86,99 @@ impl Link {
         self.inbound_id == 0
     }
 
-    fn vless(&self) -> String {
+    fn address(&self) -> String {
         let host =
             if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        let flow =
-            if self.flow.is_empty() { String::new() } else { format!("&flow={}", self.flow) };
-        // Current servers refuse apps that leave out the key exchange X25519MLKEM768. Clash apps
-        // only use it when the link says so, all others ignore the parameter.
-        format!(
-            "vless://{}@{host}:{}?type=tcp&encryption=none&security=reality{flow}&sni={}&fp={}&pbk={}&sid={}&spx=%2F\
-             &support-x25519mlkem768=true#{}",
-            self.uuid,
-            self.port,
-            encode(&self.server_name),
-            encode(&self.fingerprint),
-            encode(&self.public_key),
-            encode(&self.short_id),
-            encode(&self.name),
-        )
+        let (uuid, port, site) = (&self.uuid, self.port, encode(&self.site));
+        let name = encode(&self.name);
+        match &self.kind {
+            Details::Vless { flow, fingerprint, public_key, short_id } => {
+                let flow = if flow.is_empty() { String::new() } else { format!("&flow={flow}") };
+                // Current servers refuse apps that leave out the key exchange X25519MLKEM768.
+                // Clash apps only use it when the link says so, all others ignore the parameter.
+                format!(
+                    "vless://{uuid}@{host}:{port}?type=tcp&encryption=none&security=reality{flow}&sni={site}\
+                     &fp={}&pbk={}&sid={}&spx=%2F&support-x25519mlkem768=true#{name}",
+                    encode(fingerprint),
+                    encode(public_key),
+                    encode(short_id),
+                )
+            }
+            Details::Hysteria2 { certificate, obfs } => {
+                // Nobody vouches for the certificate, so apps have to compare it.
+                let pin = keys::fingerprint(certificate).unwrap_or_default();
+                let obfs = match obfs.as_str() {
+                    "" => String::new(),
+                    password => format!("&obfs=salamander&obfs-password={}", encode(password)),
+                };
+                format!(
+                    "hysteria2://{uuid}@{host}:{port}/?sni={site}&insecure=1&pinSHA256={pin}{obfs}#{name}"
+                )
+            }
+        }
     }
 }
 
-/// Every server a customer may use. Servers that have not joined yet are left out: they would
-/// only show up as broken in the customer's app.
+/// Every way a customer may use. Servers that have not joined yet are left out, and so is what
+/// leads to an exit that is switched off: they would only show up as broken in the app.
 pub fn for_customer(db: &Connection, settings: &Settings, user_id: i64) -> Result<Vec<Link>> {
+    let id: Option<String> = db
+        .prepare_cached("SELECT uuid FROM users WHERE id = ?1")?
+        .query_row([user_id], |r| r.get(0))
+        .optional()?;
+    let Some(id) = id else { return Ok(vec![]) };
+    let id: Uuid = id.parse().context("unreadable id")?;
     let mut q = db.prepare_cached(&format!(
-        "SELECT i.id, n.id, n.name, i.remark, i.public_host, n.address, n.detected_ip, i.public_port, i.port,
-                u.uuid, i.flow, i.server_names, i.fingerprint, i.public_key, i.short_ids
+        "SELECT i.*, n.name AS node_name, n.address, n.detected_ip
          FROM users u, inbounds i JOIN nodes n ON n.id = i.node_id
          WHERE u.id = :id AND i.enabled = 1 AND n.enabled = 1 AND n.secret_hash IS NOT NULL
             AND {HAS_ACCESS}
-         ORDER BY n.sort, n.id, i.port"
+         ORDER BY n.sort, n.id, i.protocol = 'hysteria2', i.port"
     ))?;
-    let mut links: Vec<Link> = q
+    let servers: Vec<_> = q
         .query_map(named_params! { ":id": user_id }, |r| {
-            let list = |i| -> rusqlite::Result<Vec<String>> {
-                Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or_default())
-            };
-            let first = |names: [String; 3]| names.into_iter().find(|n| !n.is_empty());
-            let (node_name, remark): (String, String) = (r.get(2)?, r.get(3)?);
-            let port: u16 = r.get(8)?;
-            Ok(Link {
-                inbound_id: r.get(0)?,
-                node_id: r.get(1)?,
-                name: if remark.is_empty() { node_name } else { remark },
-                // An agent on the panel's own server is reached at the panel's address.
-                host: first([r.get(4)?, r.get(5)?, r.get(6)?])
-                    .unwrap_or_else(|| settings.public_host.clone()),
-                port: r.get::<_, Option<u16>>(7)?.unwrap_or(port),
-                uuid: r.get(9)?,
-                flow: r.get(10)?,
-                server_name: list(11)?.into_iter().next().unwrap_or_default(),
-                fingerprint: r.get(12)?,
-                public_key: r.get(13)?,
-                short_id: list(14)?.into_iter().next().unwrap_or_default(),
-                url: String::new(),
-            })
+            let names: [String; 2] = [r.get("address")?, r.get("detected_ip")?];
+            Ok((inbounds::from_row(r)?, names))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let mut links = vec![];
+    for OpenLink { slot, exit } in exits::open_links(db, user_id)? {
+        for (inbound, [address, detected]) in &servers {
+            let server = inbound.title();
+            // An agent on the panel's own server is reached at the panel's address.
+            let host = [&inbound.public_host, address, detected, &settings.public_host]
+                .into_iter()
+                .find(|h| !h.is_empty());
+            links.push(Link {
+                name: match &exit {
+                    Some((_, exit)) => format!("{exit} · {server}"),
+                    None => server,
+                },
+                node_id: inbound.node_id,
+                inbound_id: inbound.id,
+                protocol: inbound.protocol,
+                slot,
+                exit_id: exit.as_ref().map(|(id, _)| *id),
+                host: host.cloned().unwrap_or_default(),
+                port: inbound.public_port.unwrap_or(inbound.port),
+                url: String::new(),
+                uuid: exits::link_id(id, slot).to_string(),
+                site: inbound.site().into(),
+                kind: match inbound.protocol {
+                    Kind::Vless => Details::Vless {
+                        flow: inbound.flow.clone(),
+                        fingerprint: inbound.fingerprint.clone(),
+                        public_key: inbound.public_key.clone(),
+                        short_id: inbound.short_ids.first().cloned().unwrap_or_default(),
+                    },
+                    Kind::Hysteria2 => Details::Hysteria2 {
+                        certificate: inbound.certificate.clone(),
+                        obfs: inbound.obfs.clone(),
+                    },
+                },
+            });
+        }
+    }
     // Apps tell servers apart by name, so names have to be unique.
     for i in 0..links.len() {
         let same = links[..i].iter().filter(|l| l.name == links[i].name).count();
@@ -130,7 +188,7 @@ pub fn for_customer(db: &Connection, settings: &Settings, user_id: i64) -> Resul
         if links[..i].iter().any(|l| l.name == links[i].name) {
             links[i].name = format!("{} #{}", links[i].name, i + 1);
         }
-        links[i].url = links[i].vless();
+        links[i].url = links[i].address();
     }
     Ok(links)
 }
@@ -161,25 +219,47 @@ pub fn clash(links: &[Link], title: &str, direct: &[String]) -> String {
         "mode: rule\nmixed-port: 7890\nallow-lan: false\nlog-level: warning\nunified-delay: true\nproxies:\n",
     );
     for l in links {
-        let mut proxy = json!({
-            "name": l.name,
-            "type": "vless",
-            "server": l.host,
-            "port": l.port,
-            "uuid": l.uuid,
-            "network": "tcp",
-            "udp": true,
-            "tls": true,
-            "servername": l.server_name,
-            "client-fingerprint": l.fingerprint,
-            // Left to itself, Clash omits the key exchange that current servers insist on.
-            "reality-opts": {
-                "public-key": l.public_key, "short-id": l.short_id, "support-x25519mlkem768": true,
-            },
-        });
-        if !l.flow.is_empty() {
-            proxy["flow"] = l.flow.clone().into();
-        }
+        let mut proxy = match &l.kind {
+            Details::Vless { flow, fingerprint, public_key, short_id } => {
+                let mut proxy = json!({
+                    "type": "vless",
+                    "uuid": l.uuid,
+                    "network": "tcp",
+                    "udp": true,
+                    "tls": true,
+                    "servername": l.site,
+                    "client-fingerprint": fingerprint,
+                    // Left to itself, Clash omits the key exchange that current servers insist on.
+                    "reality-opts": {
+                        "public-key": public_key, "short-id": short_id, "support-x25519mlkem768": true,
+                    },
+                });
+                if !flow.is_empty() {
+                    proxy["flow"] = flow.clone().into();
+                }
+                proxy
+            }
+            Details::Hysteria2 { certificate, obfs } => {
+                let mut proxy = json!({
+                    "type": "hysteria2",
+                    "password": l.uuid,
+                    "sni": l.site,
+                    "alpn": ["h3"],
+                    // Apps that compare the certificate do so in spite of this. The others would
+                    // not connect without it.
+                    "skip-cert-verify": true,
+                    "fingerprint": keys::fingerprint(certificate).unwrap_or_default(),
+                });
+                if !obfs.is_empty() {
+                    proxy["obfs"] = "salamander".into();
+                    proxy["obfs-password"] = obfs.clone().into();
+                }
+                proxy
+            }
+        };
+        proxy["name"] = l.name.clone().into();
+        proxy["server"] = l.host.clone().into();
+        proxy["port"] = l.port.into();
         let _ = writeln!(out, "  - {proxy}");
     }
     let (choices, servers) = choices(links, "Auto");
@@ -229,23 +309,42 @@ pub fn sing_box(links: &[Link], direct: &[String], app: &str) -> Value {
         outbounds.push(json!({ "type": "urltest", "tag": "auto", "outbounds": servers }));
     }
     for l in links {
-        let mut outbound = json!({
-            "type": "vless",
-            "tag": l.name,
-            "server": l.host,
-            "server_port": l.port,
-            "uuid": l.uuid,
-            "packet_encoding": "xudp",
-            "tls": {
-                "enabled": true,
-                "server_name": l.server_name,
-                "utls": { "enabled": true, "fingerprint": l.fingerprint },
-                "reality": { "enabled": true, "public_key": l.public_key, "short_id": l.short_id },
-            },
-        });
-        if !l.flow.is_empty() {
-            outbound["flow"] = l.flow.clone().into();
-        }
+        let mut outbound = match &l.kind {
+            Details::Vless { flow, fingerprint, public_key, short_id } => {
+                let mut outbound = json!({
+                    "type": "vless",
+                    "uuid": l.uuid,
+                    "packet_encoding": "xudp",
+                    "tls": {
+                        "enabled": true,
+                        "server_name": l.site,
+                        "utls": { "enabled": true, "fingerprint": fingerprint },
+                        "reality": { "enabled": true, "public_key": public_key, "short_id": short_id },
+                    },
+                });
+                if !flow.is_empty() {
+                    outbound["flow"] = flow.clone().into();
+                }
+                outbound
+            }
+            Details::Hysteria2 { certificate, obfs } => {
+                let mut tls = json!({ "enabled": true, "server_name": l.site, "alpn": ["h3"] });
+                // It is trusted as if someone vouched for it, but only for the name it carries.
+                if keys::is_for(certificate, &l.site) {
+                    tls["certificate"] = certificate.clone().into();
+                } else {
+                    tls["insecure"] = true.into();
+                }
+                let mut outbound = json!({ "type": "hysteria2", "password": l.uuid, "tls": tls });
+                if !obfs.is_empty() {
+                    outbound["obfs"] = json!({ "type": "salamander", "password": obfs });
+                }
+                outbound
+            }
+        };
+        outbound["tag"] = l.name.clone().into();
+        outbound["server"] = l.host.clone().into();
+        outbound["server_port"] = l.port.into();
         outbounds.push(outbound);
     }
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
@@ -326,7 +425,8 @@ mod tests {
     use crate::panel::{
         customers::{self, CustomerInput},
         db::in_memory,
-        inbounds::{self, InboundInput},
+        exits::{Line, Socks},
+        inbounds::InboundInput,
     };
     use chrono::FixedOffset;
 
@@ -353,6 +453,72 @@ mod tests {
 
     fn settings() -> Settings {
         Settings { public_host: "2001:db8::1".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn every_exit_is_a_link_of_its_own_on_every_server_and_protocol() {
+        let (db, id) = setup();
+        db.execute("DELETE FROM inbounds WHERE node_id > 1 OR port <> 443", []).unwrap();
+        let udp = InboundInput { obfs: "p&ss=1".into(), ..inbounds::defaults(1)[1].clone() };
+        let udp = inbounds::save(&db, None, &udp, 0).unwrap();
+        let socks = |port| Socks::new("192.0.2.77".into(), port, ("anna", "geheim"));
+        let ids =
+            exits::add(&db, &[(socks(1), String::new()), (socks(2), "Home".into())], None, "", 0)
+                .unwrap();
+        db.execute("UPDATE exits SET ip = '203.0.113.9', country = 'US' WHERE id = ?1", [ids[0]])
+            .unwrap();
+        let line = |exit_id| Line { slot: None, exit_id };
+        exits::set_lines(&db, id, &[line(Some(ids[0])), line(Some(ids[1])), line(None)]).unwrap();
+
+        let links = for_customer(&db, &settings(), id).unwrap();
+        let names: Vec<_> = links.iter().map(|l| l.name.as_str()).collect();
+        let wanted = [
+            "🇺🇸 203.0.113.9 · 东京 Tokyo",
+            "🇺🇸 203.0.113.9 · 东京 Tokyo HY2",
+            "Home · 东京 Tokyo",
+            "Home · 东京 Tokyo HY2",
+            "东京 Tokyo",
+            "东京 Tokyo HY2",
+        ];
+        assert_eq!(names, wanted);
+        let plain: String = db.query_row("SELECT uuid FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!((&links[0].uuid, &links[1].uuid), (&plain, &plain));
+        assert_eq!(&links[2].uuid[14..18], "4002");
+        assert_eq!(&links[4].uuid[14..18], "4003");
+        let hy2 = &links[3];
+        let pin = keys::fingerprint(&inbounds::get(&db, udp).unwrap().certificate).unwrap();
+        let start = format!(
+            "hysteria2://{}@203.0.113.5:443/?sni=www.apple.com&insecure=1&pinSHA256={pin}\
+             &obfs=salamander&obfs-password=p%26ss%3D1#Home",
+            hy2.uuid
+        );
+        assert!(hy2.url.starts_with(&start), "{}", hy2.url);
+        // Customers must not learn anything about the SOCKS5 server.
+        let clash = clash(&links, "x", &[]);
+        let sing = sing_box(&links, &[], "").to_string();
+        let seen = [clash.clone(), sing.clone(), serde_json::to_string(&links).unwrap()].concat();
+        assert!(!seen.contains("192.0.2.77") && !seen.contains("geheim"));
+        assert!(
+            clash.contains(&format!(r#""fingerprint":"{pin}""#))
+                && sing.contains("BEGIN CERTIFICATE")
+        );
+
+        // The certificate stays when the site changes, and apps are told what they need for that.
+        let moved = InboundInput { dest: "www.example.com".into(), ..Default::default() };
+        inbounds::save(&db, Some(udp), &moved, 0).unwrap();
+        let links = for_customer(&db, &settings(), id).unwrap();
+        assert!(links[1].url.contains(&format!("sni=www.example.com&insecure=1&pinSHA256={pin}#")));
+        let outbounds = sing_box(&links[1..2], &[], "")["outbounds"].clone();
+        assert_eq!(outbounds[2]["tls"]["insecure"], json!(true));
+
+        // Two exits may show the same address. Their numbers tell them apart.
+        db.execute("UPDATE exits SET name = '', ip = '203.0.113.9', country = 'US'", []).unwrap();
+        let links = for_customer(&db, &settings(), id).unwrap();
+        assert_eq!(links[0].name, "🇺🇸 203.0.113.9 · 东京 Tokyo");
+        assert_eq!(links[2].name, "🇺🇸 203.0.113.9 #2 · 东京 Tokyo");
+
+        db.execute("UPDATE exits SET enabled = 0 WHERE id = ?1", [ids[0]]).unwrap();
+        assert_eq!(for_customer(&db, &settings(), id).unwrap().len(), 4);
     }
 
     #[test]

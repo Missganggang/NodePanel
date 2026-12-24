@@ -8,13 +8,23 @@ export const zh = {
   Appearance: '外观',
   Overview: '总览',
   Customers: '客户',
+  Country: '国家/地区',
+  'All countries': '全部国家/地区',
+  Protocol: '协议',
+  Protocols: '协议',
+  Type: '类型',
+  Value: '值',
+  'Check again': '重新检查',
+  'Not known': '未知',
   Servers: '服务器',
   Inbounds: '入站',
   Plans: '套餐',
   Payments: '收款',
   Activity: '操作日志',
   Settings: '设置',
+  'Exit IPs': '落地 IP',
   'Servers with a problem': '有问题的服务器',
+  'Exit IPs with a problem': '有问题的落地 IP',
   'Sign out': '退出登录',
   Menu: '菜单',
 
@@ -69,6 +79,12 @@ export const zh = {
   unlimited: '不限',
   'unlimited traffic': '不限流量',
   'any number of devices': '不限设备数',
+  'Upload + download': '上传 + 下载',
+  'Download only': '仅下载',
+  'Upload only': '仅上传',
+  'What counts': '流量计算方式',
+  'As in the settings': '与设置相同',
+  'As in the settings ({mode})': '与设置相同（{mode}）',
   'no end': '不限时',
   'No limit': '不限',
   'Every day': '每天',
@@ -98,6 +114,9 @@ export const zh = {
   // Overview
   'Customers online': '在线客户',
   '{active} of {total} may connect': '共 {total} 位，{active} 位可用',
+  'Free exit IPs': '空闲落地 IP',
+  '{n} in use {n|has|have} a problem': '使用中的有 {n} 个异常',
+  'Those in use work': '使用中的均正常',
   'Servers online': '在线服务器',
   'Not all are connected': '有服务器未连接',
   'All are connected': '全部已连接',
@@ -129,7 +148,8 @@ export const zh = {
   'New customer': '新建客户',
   'No customers yet': '还没有客户',
   'Nobody matches these filters': '没有符合条件的客户',
-  'Name, contact, note or UUID': '名称、联系方式、备注或 UUID',
+  'Name, contact, note, UUID or exit IP': '名称、联系方式、备注、UUID 或落地 IP',
+  'Give exit IPs …': '分配落地 IP…',
   Status: '状态',
   'Any status': '全部状态',
   'Online now': '当前在线',
@@ -163,6 +183,7 @@ export const zh = {
     '选择分组或输入新分组。留空则移出分组。',
   'Delete {n} {n|customer|customers}?': '删除 {n} 位客户？',
   'Clear the selection': '取消选择',
+  'Select all {n}': '选择全部 {n} 位',
 
   // One customer
   '{n} {n|device|devices} online': '{n} 台设备在线',
@@ -197,6 +218,131 @@ export const zh = {
     '适用于链接外泄的情况。被更换的内容会立即失效。',
   'Key (UUID): every device has to update its subscription': '密钥（UUID）：所有设备都需要更新订阅',
   'Subscription link: the customer needs the new link': '订阅链接：需要把新链接发给客户',
+
+  // Links and QR codes
+  'Links and QR codes': '链接与二维码',
+  'QR codes': '二维码',
+  'Copy all': '全部复制',
+  'Copy everything for {name}': '复制 {name} 的全部内容',
+  'Download as a table (CSV)': '下载表格（CSV）',
+  'All of them in one link that updates itself': '一个链接包含以上全部，并自动更新',
+
+  // Exit IPs
+  'Exit IP': '落地 IP',
+  'Add exit IPs': '添加落地 IP',
+  'SOCKS5 servers that customers leave through, so that websites see their IP address instead of the one of your server. Paste a list, and each line becomes a VLESS address, a Hysteria2 address and a subscription link.':
+    '客户经由这些 SOCKS5 服务器访问网站，网站看到的是落地 IP，而不是您服务器的 IP。粘贴列表后，每一行都会生成一个 VLESS 地址、一个 Hysteria2 地址和一个订阅链接。',
+  'No exit IPs yet': '还没有落地 IP',
+  'Paste a list': '粘贴列表',
+  'IP address, country, customer or note': 'IP 地址、国家/地区、客户或备注',
+  'All ({n})': '全部（{n}）',
+  'Free ({n})': '空闲（{n}）',
+  'In use ({n})': '使用中（{n}）',
+  'With a problem ({n})': '异常（{n}）',
+  'Switched off ({n})': '已停用（{n}）',
+  'Nothing matches these filters': '没有符合条件的内容',
+  'Rented until': '租用到期',
+  Free: '空闲',
+  'Checking …': '正在检测…',
+  'Not checked yet': '尚未检测',
+  Works: '正常',
+  'Works in part': '部分正常',
+  'Does not work': '不可用',
+  'Switched off': '已停用',
+  'Switched on': '已启用',
+  'Switch off': '停用',
+  'Switch on': '启用',
+  'Switch off {name}?': '停用 {name}？',
+  'The links that lead out through it stop working until it is switched on again.':
+    '使用它的链接会停止工作，直到重新启用。',
+  'without UDP': '不支持 UDP',
+  Check: '检测',
+  'Check now': '立即检测',
+  'Check all': '全部检测',
+  '{n} chosen': '已选 {n} 个',
+  'Choose all {n}': '选择全部 {n} 个',
+  'Give to a customer …': '分配给客户…',
+  'Give to customers …': '分配给客户…',
+  'Put another SOCKS5 server behind it …': '更换背后的 SOCKS5 服务器…',
+  'Put other SOCKS5 servers behind them …': '批量更换 SOCKS5 服务器…',
+  'Move its customers to another one …': '将其客户移到另一个落地 IP…',
+  'Delete {n} exit IPs?': '删除 {n} 个落地 IP？',
+  'Those that customers use stay in the pool.': '有客户在使用的会保留。',
+  '{deleted} deleted, {kept} are in use and stay': '已删除 {deleted} 个，{kept} 个正在使用，已保留',
+  'Customers see it in their app. Empty means the country and the IP address.':
+    '客户会在应用中看到。留空则显示国家/地区和 IP 地址。',
+  'SOCKS5 server': 'SOCKS5 服务器',
+  'With another server behind it, customers keep their links and leave through the new one within seconds.':
+    '更换为其他服务器后，客户的链接保持不变，几秒钟内即通过新的服务器出口。',
+  'Only a reminder: you get a message in Telegram three days before.': '仅作提醒：到期前三天会通过 Telegram 通知您。',
+  'What the servers found out': '各服务器的检测结果',
+  'Another SOCKS5 server behind {name}': '更换 {name} 背后的 SOCKS5 服务器',
+  'Other SOCKS5 servers behind {n} exit IPs': '更换 {n} 个落地 IP 背后的 SOCKS5 服务器',
+  'Customers keep their links and QR codes. Within seconds they leave through the new server.':
+    '客户的链接和二维码保持不变，几秒钟内即通过新的服务器出口。',
+  'Paste {n} lines: the first one takes the place of the first exit IP below, and so on.':
+    '请粘贴 {n} 行：第一行替换下方第一个落地 IP，依此类推。',
+  '{wanted} are needed, {given} are there.': '需要 {wanted} 个，目前有 {given} 个。',
+  'Move the customers of {name}': '移动 {name} 的客户',
+  Move: '移动',
+  Moved: '已移动',
+  'They keep their links and QR codes, and leave through the other exit IP within seconds.':
+    '他们的链接和二维码保持不变，几秒钟内即通过另一个落地 IP 出口。',
+  'Choose an exit IP': '选择落地 IP',
+  'No exit IPs in the pool': 'IP 池中没有落地 IP',
+  'The server’s own address': '服务器自身的 IP',
+  'Add an exit IP': '添加落地 IP',
+  'The IP address that websites see. Each one has links of its own, and the customer chooses in the app. Links that stay in this list never change, even if you put another exit IP behind them.':
+    '网站看到的 IP 地址。每个落地 IP 都有各自的链接，由客户在应用中选择。只要链接保留在此列表中就永远不变，即使更换其背后的落地 IP。',
+  'All of them share these exit IPs. For one each, use the page “Exit IPs”.':
+    '他们会共用这些落地 IP。如需每人一个，请使用“落地 IP”页面。',
+
+  // Adding exit IPs
+  Paste: '粘贴',
+  'Check and assign': '检测与分配',
+  'SOCKS5 servers, one per line': 'SOCKS5 服务器，每行一个',
+  'One SOCKS5 server per line, the way the provider lists them. All usual formats are understood, with or without a login. What follows # becomes the name.':
+    '每行一个 SOCKS5 服务器，直接粘贴服务商提供的列表即可。支持各种常见格式，有无账号密码均可。# 后面的内容会作为名称。',
+  '{n} SOCKS5 {n|server|servers} found': '识别到 {n} 个 SOCKS5 服务器',
+  '{n} of them in the pool already': '其中 {n} 个已在 IP 池中',
+  '{n} listed twice': '{n} 个重复',
+  'Line {n}: {problem}': '第 {n} 行：{problem}',
+  'and {n} more': '另有 {n} 行',
+  'At most {most} can be added at a time. Add the others afterwards.': '每次最多可添加 {most} 个，其余的请随后再添加。',
+  'This is not a SOCKS5 server with address and port': '不是包含地址和端口的 SOCKS5 服务器',
+  'There is a user name but no password': '有用户名但没有密码',
+  'This is an HTTP proxy. A SOCKS5 server is needed; many providers offer both with the same login.':
+    '这是 HTTP 代理，需要的是 SOCKS5。许多服务商用同一账号提供两种协议。',
+  'This is another kind of proxy. A SOCKS5 server is needed.': '这是其他类型的代理，需要的是 SOCKS5。',
+  'For example the provider': '例如服务商名称',
+  'With an end date you get a message in Telegram three days before.':
+    '填写到期日后，到期前三天会通过 Telegram 通知您。',
+  'Add {n} and check': '添加 {n} 个并检测',
+  'Give exit IPs to customers': '分配落地 IP 给客户',
+  'No connected server could check them. That happens by itself as soon as a server is there.':
+    '目前没有已连接的服务器可以检测。有服务器接入后会自动检测。',
+  '{n} of {total} chosen': '已选 {n} / {total}',
+  '{n} are still being checked …': '还有 {n} 个正在检测…',
+  'Only the {n} that {n|does|do} not work': '只看无法使用的 {n} 个',
+  '{n} {n|customer has|customers have} no name yet': '还有 {n} 位客户没有名称',
+  '{n} without a customer {n|stays|stay} in the pool': '{n} 个未选择客户的将留在 IP 池中',
+  'Fill in customers without an exit IP ({n})': '填入还没有落地 IP 的客户（{n} 位）',
+  'Common name, such as VIP': '统一名称，例如 VIP',
+  'Number them': '自动编号',
+  'Name of the customer': '客户名称',
+  'used by {names}': '使用者：{names}',
+  'A new customer for each exit IP': '每个落地 IP 新建一位客户',
+  'One new customer who gets all of them': '新建一位客户，使用全部落地 IP',
+  'Customers who are here already': '分配给已有客户',
+  'Nobody yet: they wait in the pool': '暂不分配，先放入 IP 池',
+  'Whoever has no exit IP yet keeps their links and QR codes, which lead out through the new one from now on. Others get additional links.':
+    '还没有落地 IP 的客户，其链接和二维码保持不变，从现在起改由新的落地 IP 出口；已有落地 IP 的客户会得到额外的链接。',
+  'All of this applies to each of the {n} customers.': '以上设置适用于这 {n} 位客户中的每一位。',
+  Assign: '分配',
+  Assigned: '已分配',
+  'Create {n} {n|customer|customers}': '创建 {n} 位客户',
+  '{n} {n|exit IP is|exit IPs are} free': '空闲落地 IP：{n} 个',
+  '{n} are needed': '需要 {n} 个',
 
   // Customer form
   'How many': '数量',
@@ -261,12 +407,40 @@ export const zh = {
   System: '系统',
   'up for {time}': '已开机 {time}',
   '30 days: {amount}': '30 天：{amount}',
-  'The agent restarts with the new version': '代理程序正以新版本重启',
+  'The agent restarts with the new version. Connections are back in a few seconds.':
+    '代理程序正以新版本重启，连接几秒钟后恢复。',
   'Update the agent from {old} to {new}': '将代理程序从 {old} 更新到 {new}',
   'This must be a list: [ … ]': '必须是列表：[ … ]',
   'Address for customers': '客户连接地址',
-  'A domain or IP address. Empty means the address the server connects from.':
-    '域名或 IP 地址。留空则使用服务器连接面板时的地址。',
+  'Domain (recommended)': '域名（推荐）',
+  'Links and QR codes then contain this name instead of the IP address. If you ever move to another machine, you only change where the domain leads, and nobody needs a new code. Empty means the IP address.':
+    '链接和二维码会使用该域名而不是 IP 地址。以后更换服务器时，只需修改域名解析，客户无需更换二维码。留空则使用 IP 地址。',
+  'Subscriptions get the new address by themselves. Single links and QR codes that were handed out before keep the old one.':
+    '订阅会自动更新为新地址。之前发出的单独链接和二维码仍使用旧地址。',
+  'Looking where {name} leads …': '正在查询 {name} 的解析…',
+  'Where {name} leads cannot be found out right now': '暂时查询不到 {name} 的解析结果',
+  'Tested at {ip}, because {name} does not lead to this server yet.': '{name} 尚未解析到此服务器，因此测试的是 {ip}。',
+  'What to do': '如何处理',
+  '{name} leads to this server. Links will work after every move.':
+    '{name} 已解析到这台服务器。以后更换服务器，链接依然可用。',
+  '{name} still leads to the previous machine': '{name} 仍解析到之前的服务器',
+  '{name} leads to Cloudflare, which does not pass on connections of this kind':
+    '{name} 解析到 Cloudflare，它不转发此类连接',
+  '{name} does not lead anywhere yet': '{name} 尚未解析',
+  '{name} leads to {ips} and not to this server': '{name} 解析到 {ips}，而不是这台服务器',
+  'In Cloudflare’s DNS settings, switch this record to “DNS only” (grey cloud).':
+    '请在 Cloudflare 的 DNS 设置中，将该记录改为“仅 DNS”（灰色云朵）。',
+  'Where the domain is managed, this record has to exist. A change takes some minutes to arrive.':
+    '请在域名管理处添加或修改以下记录，更改需要几分钟生效。',
+  'Move to another machine …': '迁移到新服务器…',
+  'The previous machine {ip} goes on until {time}': '旧服务器 {ip} 会继续运行到 {time}',
+  'It still serves customers whose apps know the old address. After that it stops by itself.':
+    '它仍为使用旧地址的客户提供服务，到期后会自动停止。',
+  'Stop the previous machine {ip}?': '停止旧服务器 {ip}？',
+  'Customers who are still connected through it have to connect again, to the new one.':
+    '仍通过它连接的客户需要重新连接到新服务器。',
+  'Stop it now': '立即停止',
+  'It stops within seconds': '几秒钟内停止',
   'In use': '启用',
   'Traffic counts': '流量倍率',
   '2 counts every gigabyte twice, for expensive servers. 0 makes the traffic free.':
@@ -282,6 +456,8 @@ export const zh = {
   'Own outbounds and routing rules': '自定义出站与路由规则',
   'In the format of Xray’s configuration. The server tests them before they are saved. What is blocked above stays blocked.':
     '使用 Xray 配置格式。保存前服务器会先测试。上面屏蔽的内容始终保持屏蔽。',
+  'For customers with an exit IP, only rules that block something count. Rules with IP addresses do not apply to names there, because the exit looks them up.':
+    '对使用落地 IP 的客户，只有屏蔽规则有效；其中按 IP 地址匹配的规则对域名无效，因为域名由落地端解析。',
   Outbounds: '出站',
   Rules: '规则',
   'Logs of {name}': '{name} 的日志',
@@ -304,15 +480,37 @@ export const zh = {
   'Install {name}': '安装 {name}',
   Done: '完成',
   'Customers see it in their app, for example “Tokyo 1”.': '客户会在应用中看到，例如“东京 1”。',
-  'The connection is VLESS over TCP with REALITY and Vision. Keys are created for you.':
-    '连接方式为 VLESS + TCP + REALITY + Vision，密钥会自动生成。',
+  'Move {name} to another machine': '将 {name} 迁移到新服务器',
+  'The new machine takes over everything: name, keys, customers and settings. Install it with its login or with the same command as before. The old one goes on for 7 days, so nobody is cut off in the meantime.':
+    '新服务器会接管全部内容：名称、密钥、客户和设置。可以用它的登录信息安装，也可以使用与之前相同的命令。旧服务器会继续运行 7 天，期间客户不会断线。',
+  'Afterwards, let {name} lead to the new machine. All links and QR codes stay valid.':
+    '安装后请将 {name} 解析到新服务器，所有链接和二维码继续有效。',
+  'Links of this server contain the domain of the panel, {name}. They stay valid if the panel moves to the new machine as well.':
+    '该服务器的链接使用面板的域名 {name}。如果面板也一起迁移到新机器，链接将继续有效。',
+  'This server has no domain, so its links contain an IP address': '这台服务器没有设置域名，链接中包含的是 IP 地址',
+  'On a machine with another IP address, customers need new links and QR codes; only subscriptions update themselves. If you set a domain under “Edit” now, this is the last time.':
+    '换到其他 IP 的服务器后，客户需要新的链接和二维码，只有订阅会自动更新。现在在“编辑”中设置域名，以后就不必再更换。',
+  'VLESS over TCP with REALITY is always there. Hysteria2 is often faster on bad lines. Keys are created for you.':
+    '始终提供 VLESS + TCP + REALITY。线路质量较差时，Hysteria2 往往更快。密钥会自动生成。',
+  'Also offer Hysteria2 over UDP': '同时提供 Hysteria2（UDP）',
+  'The panel signs in, installs everything and opens the ports in the server’s firewall. You do not have to do anything on the server.':
+    '面板会自动登录、完成安装并在服务器防火墙中放行端口，您无需在服务器上进行任何操作。',
+  'Meanwhile, let the domain lead to this server': '同时，请将域名解析到这台服务器',
+  'Links of this server contain its IP address': '这台服务器的链接中包含 IP 地址',
+  'Set a domain under “Edit” before you hand out links, and they survive a move to another machine.':
+    '发放链接前请先在“编辑”中设置域名，这样以后更换服务器时链接依然有效。',
   'With a command': '使用命令',
   'With the server’s login': '使用服务器登录信息',
-  'Run this on the new server, as root or as a user who may use sudo:':
-    '在新服务器上以 root 或可使用 sudo 的用户运行：',
+  'Run this on the server, as root or as a user who may use sudo:':
+    '在服务器上以 root 或可使用 sudo 的用户运行：',
+  'The command stays the same and never expires. Keep it: run it again on this machine to repair or update it, or on another one, which then takes this server’s place. Whoever has it can do that, so do not show it to others.':
+    '该命令始终不变，永不过期，请妥善保存：在这台服务器上再次运行可修复或更新；在其他服务器上运行，则由新服务器接替它。任何拿到命令的人都能这样做，请勿外泄。',
+  'Replace the command?': '更换命令？',
+  'For when others have seen it. The one so far stops working; the server itself goes on.':
+    '适用于命令外泄的情况。原来的命令会失效，服务器继续运行。',
+  'Replace it …': '更换…',
   'Copy the command': '复制命令',
   'Turn on BBR (faster on long routes)': '开启 BBR（长距离线路更快）',
-  'Works once, until {time}.': '仅可使用一次，有效期至 {time}。',
   'Debian, Ubuntu, Rocky, Alma and Fedora are supported, on Intel, AMD and ARM.':
     '支持 Debian、Ubuntu、Rocky、Alma 和 Fedora，适用于 Intel、AMD 和 ARM。',
   'Waiting for the server to connect …': '等待服务器连接…',
@@ -340,11 +538,27 @@ export const zh = {
   'Port {port} is already used by another program on this server': '端口 {port} 已被这台服务器上的其他程序占用',
   'Open TCP port {port} in the firewall, both on the server and at your hosting provider.':
     '请在服务器自身的防火墙和服务商的安全组中都放行 TCP 端口 {port}。',
+  'Open UDP port {port} in the firewall, both on the server and at your hosting provider. On the server, “Install again” does it. If the provider does not let UDP through at all, customers can still use VLESS.':
+    '请在服务器自身的防火墙和服务商的安全组中都放行 UDP 端口 {port}。服务器上的防火墙可通过“重新安装”自动放行。如果服务商完全不支持 UDP，客户仍可使用 VLESS。',
 
   // Inbounds
   'Add an inbound': '添加入站',
-  'An inbound is a port on a server that customers connect to, with VLESS over TCP and REALITY. Usually one per server is enough.':
-    '入站是客户在服务器上连接的端口，使用 VLESS + TCP + REALITY。通常每台服务器一个就够了。',
+  'An inbound is a port on a server that customers connect to: VLESS over TCP with REALITY, or Hysteria2 over UDP. One of each per server is enough.':
+    '入站是客户在服务器上连接的端口：VLESS + TCP + REALITY，或基于 UDP 的 Hysteria2。每台服务器各一个就够了。',
+  'Without Hysteria2 so far: {names}': '尚未提供 Hysteria2：{names}',
+  'Give it to everyone who has VLESS on this server': '同时提供给可以使用此服务器 VLESS 的所有客户',
+  'Otherwise only plans and customers with all servers get it.': '否则只有选择“全部服务器”的套餐和客户才会得到它。',
+  'It runs over UDP beside VLESS and is often faster on bad lines. Customers get it with the next update of their subscription. Afterwards, run “Install again” for the server once: that opens the UDP port in its firewall.':
+    '它通过 UDP 与 VLESS 同时运行，线路质量较差时往往更快。客户下次更新订阅时即可获得。添加后请对该服务器执行一次“重新安装”，以便在其防火墙中放行 UDP 端口。',
+  'Add it to {name}': '添加到 {name}',
+  'Disguise as the site': '伪装网站',
+  'Whoever probes the port sees this site. Empty means {name}.': '探测该端口的人会看到这个网站。留空则使用 {name}。',
+  'Obfuscation password': '混淆密码',
+  'Usually not needed. With one, packets look like noise (Salamander): for networks that slow down or block this kind of traffic. Everyone gets new links with it.':
+    '通常不需要。设置后数据包看起来像随机噪声（Salamander），适用于会限速或封锁此类流量的网络。设置后所有人的链接都会改变。',
+  'Create one': '生成',
+  'The UDP port has to be open in the firewall. After saving, the panel tests it from outside and tells you what to do.':
+    '防火墙必须放行该 UDP 端口。保存后面板会从外部测试，并告诉您该怎么做。',
   'No inbounds yet': '还没有入站',
   'Add a server first': '请先添加服务器',
   Port: '端口',
@@ -361,6 +575,16 @@ export const zh = {
   'Whoever probes the server sees this site. Good choices are large foreign sites near the server that are not blocked and not behind a CDN.':
     '探测服务器的人会看到这个网站。宜选择离服务器较近、未被屏蔽且不使用 CDN 的大型境外网站。',
   'Empty means {name}.': '留空则使用 {name}。',
+  'Show recommended sites': '查看推荐网站',
+  'Recommended sites': '推荐的目标网站',
+  'Large sites that meet everything REALITY needs. The best one is at home where your server is and answers it quickly. A site that few others use as a disguise stands out less than the default.':
+    '这些大型网站满足 REALITY 的全部要求。最好选择与服务器同一地区且响应快的网站。较少被他人用作伪装的网站，比默认网站更不显眼。',
+  'Test all from the server': '从服务器测试全部',
+  'Test all': '测试全部',
+  'Not from here': '此处不可用',
+  Use: '使用',
+  Worldwide: '全球',
+  Europe: '欧洲',
   'This site cannot be used: {error}': '该网站不可用：{error}',
   'Works as a destination. Answers in {n} ms.': '可以作为目标网站，响应时间 {n} 毫秒。',
   'This site lacks something REALITY needs': '该网站缺少 REALITY 所需的功能',
@@ -371,8 +595,8 @@ export const zh = {
   'Destinations of Apple, iCloud and Microsoft are watched more closely.':
     '以 Apple、iCloud 或 Microsoft 为目标更容易被重点关注。',
   'Sites use port 443; another port stands out.': '网站通常使用 443 端口，其他端口更显眼。',
-  'Changes to port, destination or keys reach customers with the next update of their subscription.':
-    '端口、目标网站或密钥的更改，会在客户下次更新订阅时生效。',
+  'The port, the site and the keys are part of the links. After a change, subscriptions follow with their next update; single links and QR codes have to be handed out again.':
+    '端口、网站和密钥都包含在链接中。修改后，订阅会在下次更新时自动生效；单独的链接和二维码需要重新发给客户。',
   'Server names (SNI)': '服务器名称（SNI）',
   'Empty means the name of the destination site.': '留空则使用目标网站的名称。',
   'Public key': '公钥',
@@ -455,9 +679,16 @@ export const zh = {
   'Added a server': '添加服务器',
   'Edited a server': '编辑服务器',
   'Deleted a server': '删除服务器',
-  'Created an install command': '生成安装命令',
+  'Replaced an install command': '更换安装命令',
   'Installed a server over SSH': '通过 SSH 安装服务器',
   'A server joined': '服务器已接入',
+  'Stopped a previous machine': '停止旧服务器',
+  'Added exit IPs': '添加落地 IP',
+  'Edited an exit IP': '编辑落地 IP',
+  'Put other servers behind exit IPs': '更换落地 IP 背后的服务器',
+  'Gave exit IPs to customers': '分配落地 IP',
+  'Moved customers to another exit IP': '将客户移到另一个落地 IP',
+  'Deleted exit IPs': '删除落地 IP',
   'Restarted Xray': '重启 Xray',
   'Updated an agent': '更新代理程序',
   'Added an inbound': '添加入站',
@@ -516,11 +747,21 @@ export const zh = {
     '反向代理的超时时间不能少于 60 秒。',
   'In use now: {names}, issued by {issuer}, valid until {date}.':
     '当前使用：{names}，颁发者 {issuer}，有效期至 {date}。',
-  'Version on all servers': '所有服务器的版本',
+  'What counts towards the limit of a customer': '客户流量的计算方式',
+  'Applies to traffic from now on. A plan or a customer can have a rule of their own.':
+    '从现在起对新流量生效。套餐或客户可以单独设置。',
+  'Upload + download (recommended)': '上传 + 下载（推荐）',
+  'Download only: what the customer receives': '仅下载：客户接收的数据',
+  'Upload only: what the customer sends': '仅上传：客户发送的数据',
+  'Programs on the servers': '服务器上的程序',
+  'Version of Xray': 'Xray 版本',
+  'Outdated apps are refused: they need Xray 25.6.8, mihomo 1.19.10 or sing-box 1.14.5 inside, or later.':
+    '过旧的应用会被拒绝：应用内核须为 Xray 25.6.8、mihomo 1.19.10、sing-box 1.14.5 或更高版本。',
+  'Update the agents on the servers together with the panel': '面板更新后，自动更新各服务器上的代理程序',
+  'One server after the other, as long as the last one has come back. Connections are interrupted for a few seconds.':
+    '逐台更新，上一台恢复在线后才更新下一台。更新时连接会中断几秒。',
   'Servers switch within a minute; connections drop for a few seconds. If a version cannot be downloaded or does not start, the old one goes on.':
     '服务器会在一分钟内切换，连接会中断几秒钟。如果新版本无法下载或无法启动，则继续运行旧版本。',
-  'Since version 26.9.9 Xray refuses outdated apps: they need Xray 25.6.8, mihomo 1.19.10 or sing-box 1.14.5 inside, or later. If customers cannot update, use 26.3.27. It has to restart, which interrupts everyone for a few seconds, whenever a customer who is online gets cut off.':
-    '自 26.9.9 版起，Xray 会拒绝过旧的应用：应用内核须为 Xray 25.6.8、mihomo 1.19.10、sing-box 1.14.5 或更高版本。如果客户无法更新，请使用 26.3.27。该版本在停用在线客户时必须重启，所有客户会中断几秒钟。',
   'Enter a version': '请输入版本',
   'tested with this panel': '已通过本面板测试',
   preview: '预览版',
@@ -623,8 +864,16 @@ export const zh = {
   Restore: '恢复',
   'Restore a backup …': '恢复备份…',
   'Move over from 3x-ui': '从 3x-ui 迁移',
-  'Takes over VLESS + TCP + REALITY inbounds and their customers with keys, UUIDs, limits and used traffic. Customers do not have to change anything. In 3x-ui, get the file with Backup & Restore → Back Up. A copy of x-ui.db is not enough: the latest changes are in another file.':
-    '导入 VLESS + TCP + REALITY 入站及其客户，包括密钥、UUID、限制和已用流量，客户无需任何更改。请在 3x-ui 中通过“备份和恢复 → 备份”获取文件。直接复制 x-ui.db 是不够的：最新的更改保存在另一个文件中。',
+  'Takes over VLESS + TCP + REALITY inbounds and their customers with keys, UUIDs, limits, used traffic and SOCKS5 exit IPs. Customers do not have to change anything. In 3x-ui, get the file with Backup & Restore → Back Up. A copy of x-ui.db is not enough: the latest changes are in another file.':
+    '导入 VLESS + TCP + REALITY 入站及其客户，包括密钥、UUID、限制、已用流量和 SOCKS5 落地 IP，客户无需任何更改。请在 3x-ui 中通过“备份和恢复 → 备份”获取文件。直接复制 x-ui.db 是不够的：最新的更改保存在另一个文件中。',
+  '{n} SOCKS5 {n|server|servers} found, and who leaves through which one. They become exit IPs.':
+    '找到 {n} 个 SOCKS5 服务器及其对应的客户，它们会成为落地 IP。',
+  '{n} {n|exit IP was|exit IPs were} added to the pool and given to those who used them before.':
+    '{n} 个落地 IP 已加入 IP 池，并分配给原来的使用者。',
+  'Left through several exit IPs, one for each inbound. The links they have now all use the first one; their subscription has the others:':
+    '原来按入站使用不同的落地 IP。他们现有的链接都改用第一个，其余的在订阅中：',
+  'Left through something other than a SOCKS5 server. Here they leave from the server itself, until you give them an exit IP:':
+    '原来的出口不是 SOCKS5 服务器。在这里他们先使用服务器自身的 IP，直到您为其分配落地 IP：',
   'Choose the file …': '选择文件…',
   '{n} {n|customer|customers} found. Choose the inbounds to take over:':
     '找到 {n} 位客户。请选择要导入的入站：',
@@ -635,13 +884,15 @@ export const zh = {
   'without REALITY': '未使用 REALITY',
   incomplete: '配置不完整',
   'To the server': '导入到服务器',
-  'If 3x-ui ran an Xray version before 26.9.9, the customers’ apps may be too old for newer ones. Then set the version on all servers to 26.3.27 first.':
-    '如果 3x-ui 使用的是 26.9.9 之前的 Xray，客户的应用对新版本来说可能过旧。请先把所有服务器的版本设为 26.3.27。',
+  'If 3x-ui ran an Xray version before 26.9.9, some customers may have apps that are too old now: they need Xray 25.6.8, mihomo 1.19.10 or sing-box 1.14.5 inside, or later. Have them update first.':
+    '如果 3x-ui 使用的是 26.9.9 之前的 Xray，部分客户的应用可能过旧：应用内核须为 Xray 25.6.8、mihomo 1.19.10、sing-box 1.14.5 或更高版本。请先让客户更新应用。',
   '3x-ui can keep running until this is done. When the server has another IP address, customers with single links need new ones; subscriptions update themselves.':
     '在此完成之前，3x-ui 可以继续运行。如果服务器的 IP 地址不同，使用单独链接的客户需要新链接；使用订阅的会自动更新。',
   'This server already has {n|an inbound on port|inbounds on ports} {ports}. The keys and settings from 3x-ui replace {n|its|their} own.':
     '此服务器的端口 {ports} 上已有入站，其密钥和设置将替换为 3x-ui 中的。',
   'Customers who already use it have to update their subscription once.': '已在使用它的客户需要更新一次订阅。',
+  'Customers also get Hysteria2 on this server, as a second entry in their apps.':
+    '客户还会同时获得这台服务器的 Hysteria2，在应用中显示为另一个节点。',
   'Leave 3x-ui running for now': '暂时不要停用 3x-ui',
   '“{server}” cannot serve customers yet. As soon as Xray runs there, the command that switches off 3x-ui appears here.':
     '“{server}”目前还不能为客户提供服务。等 Xray 在那里运行后，这里会显示停用 3x-ui 的命令。',
@@ -688,12 +939,28 @@ export const errorsByText: Record<string, string> = {
   'The name contains unusable characters': '名称包含不可用的字符',
   'The name must have 1 to 40 characters': '名称长度须为 1 到 40 个字符',
   "Enter the panel's domain or IP address, without port": '请输入面板的域名或 IP 地址，不含端口',
-  'Create between 1 and 500 customers at a time': '每次可创建 1 到 500 位客户',
   'Enter a number of days between 0 and 36500': '请输入 0 到 36500 之间的天数',
   'Limits cannot be negative': '限制不能为负数',
   'Price and limits cannot be negative': '价格和限制不能为负数',
   'Start again: the key is damaged': '请重新开始：密钥已损坏',
   'The Telegram address must start with https://': 'Telegram 地址必须以 https:// 开头',
+  'Create between 1 and 10000 customers at a time': '每次可创建 1 到 10000 位客户',
+  'Add between 1 and 2000 exits at a time': '每次可添加 1 到 2000 个落地 IP',
+  'Two links have the same number': '两个链接的编号相同',
+  'This UUID already stands for another link of this customer': '该 UUID 已用于此客户的另一个链接',
+  'Enter the address and port of a SOCKS5 server': '请输入 SOCKS5 服务器的地址和端口',
+  'Enter both a user name and a password, or neither': '请同时填写用户名和密码，或都不填写',
+  'SOCKS5 has no room for a login this long': '用户名或密码过长，SOCKS5 不支持',
+  'For Hysteria2, enter just the name of a website': 'Hysteria2 只需填写网站名称',
+  // Why an exit does not work, as the servers put it
+  'The name of the SOCKS5 server cannot be found': 'SOCKS5 服务器的域名无法解析',
+  'The SOCKS5 server does not answer': 'SOCKS5 服务器无响应',
+  'The SOCKS5 server refuses connections on this port': 'SOCKS5 服务器拒绝该端口的连接',
+  'There is no SOCKS5 server at this address': '该地址上没有 SOCKS5 服务器',
+  'The SOCKS5 server refuses the user name or password': 'SOCKS5 服务器拒绝了用户名或密码',
+  'The SOCKS5 server wants a user name and password': 'SOCKS5 服务器要求用户名和密码',
+  'The login works, but the SOCKS5 server opens no connections. Its traffic may be used up.':
+    '登录成功，但 SOCKS5 服务器无法建立连接，流量可能已用完。',
 }
 
 export const errorsByCode: Record<string, string> = {
@@ -726,14 +993,19 @@ export const errorsByCode: Record<string, string> = {
   path_invalid: '路径须为 3 到 64 个字母、数字、- 或 _，且互不相同',
   url_invalid: '请输入完整链接，例如 https://t.me/name',
   version_invalid: 'Xray 版本无效',
-  version_too_old: '本面板需要 Xray 26.3.27 或更高版本',
+  version_too_old: '本面板需要 Xray 26.10.21 或更高版本',
   certificate_invalid: '证书不可用：{message}',
   acme_failed: '无法获取证书：{message}',
   node_offline: '该服务器当前未连接',
   node_failed: '服务器报告：{message}',
   node_timeout: '服务器未及时响应',
   routing_invalid: '服务器不接受这些规则：{message}',
-  join_token: '该安装命令已过期或已使用，请在面板中重新生成',
+  join_token: '该安装命令已失效，请在面板中复制新的命令',
+  exit_invalid: 'SOCKS5 服务器无效：{message}',
+  exit_known: '该 SOCKS5 服务器已是 IP 池中的另一个落地 IP',
+  exit_count: '新服务器的数量必须与所选落地 IP 的数量相同',
+  no_checker: '目前没有已连接的服务器可以检测。请先安装服务器，或更新其代理程序。',
+  obfs_invalid: '混淆密码须为 4 到 64 个字母、数字或符号',
   no_build: '没有适用于该处理器的程序：{message}',
   xray_download: '无法下载 Xray：{message}',
   github_unreachable: 'GitHub 暂时无法访问，请稍后再试或直接输入版本',

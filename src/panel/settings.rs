@@ -1,5 +1,6 @@
 //! Panel settings, stored as one JSON document.
 
+use super::customers::CountMode;
 use crate::{util::random_code, xray::release};
 use anyhow::{Context, Result};
 use chrono::FixedOffset;
@@ -50,8 +51,12 @@ pub struct Settings {
     pub sub_show_usage: bool,
     pub currency: String,
     pub utc_offset_minutes: i32,
+    /// Which traffic uses up a quota, unless a plan or customer says otherwise.
+    pub count_mode: CountMode,
 
     pub xray_version: String,
+    /// Servers get the panel's version of the agent by themselves after the panel was updated.
+    pub update_agents: bool,
 
     pub telegram_token: String,
     pub telegram_admins: Vec<i64>,
@@ -87,7 +92,9 @@ impl Default for Settings {
             sub_show_usage: false,
             currency: "USD".into(),
             utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
+            count_mode: CountMode::Both,
             xray_version: release::DEFAULT_VERSION.into(),
+            update_agents: true,
             telegram_token: String::new(),
             telegram_admins: vec![],
             telegram_api: "https://api.telegram.org".into(),
@@ -104,7 +111,15 @@ impl Settings {
         let json: Option<String> = db
             .query_row("SELECT value FROM settings WHERE key = 'panel'", [], |r| r.get(0))
             .optional()?;
-        json.map(|j| serde_json::from_str(&j).context("reading the settings")).transpose()
+        let settings: Option<Self> =
+            json.map(|j| serde_json::from_str(&j).context("reading the settings")).transpose()?;
+        Ok(settings.map(|mut s| {
+            // Chosen before an update, and too old for what servers have to do since then.
+            if release::is_older(&s.xray_version, release::OLDEST_VERSION) {
+                s.xray_version = release::DEFAULT_VERSION.into();
+            }
+            s
+        }))
     }
 
     pub fn save(&self, db: &Connection) -> Result<()> {

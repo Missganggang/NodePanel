@@ -143,7 +143,9 @@ update() {
     copy_program
     write_unit
     start || does_not_start
-    say "Done. This is version $("$app/nodepanel" --version | cut -d ' ' -f 2). Update the agents in the panel under Servers."
+    say "Done. This is version $("$app/nodepanel" --version | cut -d ' ' -f 2)."
+    echo "    Within a few minutes the panel updates the agents on the servers, one after the other,"
+    echo "    unless you turned that off under Settings."
     as_panel panel info --dir "$data"
     # So it is after "--uninstall", which leaves the data.
     if [ -f /var/lib/nodepanel-agent/agent.json ] && [ ! -f /etc/systemd/system/nodepanel-agent.service ]; then
@@ -189,7 +191,7 @@ install_new() {
     }
     if [ "$node" != - ]; then
         say "Setting up this server as \"$node\""
-        systemctl is-active --quiet nodepanel-agent || other=$(user_of_port 443)
+        systemctl is-active --quiet nodepanel-agent || other=$(user_of_port 443 tu)
         command=$(as_panel panel add-node --dir "$data" "$node" --token)
         # shellcheck disable=SC2086 # three words: address, token, key
         set -- $command
@@ -212,9 +214,10 @@ show_login() {
     printf '%s\n' "$login" | sed -n '/Address:/,$p'
 }
 
-# Prints the name of the program that listens on a port, or nothing if the port is free.
+# Prints the name of the program that listens on a port, or nothing if the port is free. The second
+# word tells where to look: t for TCP, which is the default, u for UDP, tu for both.
 user_of_port() {
-    ss -Hltnp "sport = :$1" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1
+    ss "-Hlnp${2:-t}" "sport = :$1" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1
 }
 
 # Runs the program with the rights of the panel's own account, plus the one to open port 80.
@@ -305,7 +308,7 @@ remove() {
         [ -f "/etc/systemd/system/$service.service" ] || continue
         systemctl disable --quiet --now "$service" 2>/dev/null || true
         rm -f "/etc/systemd/system/$service.service"
-        rm -rf "/opt/$service"
+        rm -rf "/opt/${service:?}"
         say "Removed $service"
     done
     systemctl daemon-reload

@@ -1,7 +1,7 @@
 //! What the panel keeps in memory about its nodes: connected devices and commands on their way.
 
 use super::devices::Devices;
-use crate::shared::{Action, Command, CommandResult};
+use crate::shared::{AGENT_LEVEL, Action, Command, CommandResult};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -11,7 +11,10 @@ use tokio::sync::{Notify, oneshot};
 #[derive(Default)]
 pub struct Live {
     pub devices: Mutex<Devices>,
+    /// Exits that are being checked right now, and by how many servers.
+    pub checking: Mutex<HashMap<i64, usize>>,
     commands: Mutex<Commands>,
+    levels: Mutex<HashMap<i64, u32>>,
 }
 
 #[derive(Default)]
@@ -44,6 +47,16 @@ impl Drop for Pending<'_> {
 }
 
 impl Live {
+    /// Remembers what a node's agent understands.
+    pub fn set_level(&self, node_id: i64, level: u32) {
+        lock(&self.levels).insert(node_id, level);
+    }
+
+    /// Whether a node's agent understands everything this panel may ask of it.
+    pub fn is_current(&self, node_id: i64) -> bool {
+        lock(&self.levels).get(&node_id).is_some_and(|l| *l >= AGENT_LEVEL)
+    }
+
     pub fn send(&self, node_id: i64, action: Action) -> Pending<'_> {
         let id = uuid::Uuid::new_v4().to_string();
         let (tx, answer) = oneshot::channel();

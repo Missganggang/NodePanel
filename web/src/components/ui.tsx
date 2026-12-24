@@ -21,6 +21,7 @@ import {
   Input,
   InputNumber,
   type InputNumberProps,
+  Pagination,
   Popover,
   QRCode,
   Result,
@@ -30,8 +31,19 @@ import {
   Tooltip,
 } from 'antd'
 import dayjs, { type Dayjs } from 'dayjs'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
-import { ApiError, type Customer, type Inbound, type Node, type Plan, type Status, api } from '../api'
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
+import {
+  ApiError,
+  type CountMode,
+  type Customer,
+  type Exit,
+  type Inbound,
+  type Node,
+  type Plan,
+  type Protocol,
+  type Status,
+  api,
+} from '../api'
 import { ago, at, bytes, copy, date, dateTime, locale } from '../format'
 import { t } from '../i18n'
 
@@ -39,6 +51,19 @@ export const useNodes = () =>
   useQuery({ queryKey: ['nodes'], queryFn: () => api.get<Node[]>('nodes'), refetchInterval: 5000 })
 export const useInbounds = () => useQuery({ queryKey: ['inbounds'], queryFn: () => api.get<Inbound[]>('inbounds') })
 export const usePlans = () => useQuery({ queryKey: ['plans'], queryFn: () => api.get<Plan[]>('plans') })
+export const useExits = () =>
+  useQuery({
+    queryKey: ['exits'],
+    queryFn: () => api.get<Exit[]>('exits'),
+    // Whoever waits for a check wants to see its result right away.
+    refetchInterval: (query) => (query.state.data?.some((e) => e.checking) ? 1500 : 15_000),
+  })
+export const useExitFigures = () =>
+  useQuery({
+    queryKey: ['exit-figures'],
+    queryFn: () => api.get<{ total: number; free: number; trouble: number }>('exits/figures'),
+    refetchInterval: 30_000,
+  })
 
 export function Page(props: { title: string; actions?: ReactNode; children: ReactNode }) {
   return (
@@ -49,6 +74,40 @@ export function Page(props: { title: string; actions?: ReactNode; children: Reac
       </div>
       {props.children}
     </main>
+  )
+}
+
+/** Rows below each other, a page at a time: thousands of them at once bring a browser to a standstill. */
+export function Paged<Row>(props: {
+  rows: Row[]
+  size?: number
+  className?: string
+  style?: CSSProperties
+  /** Draws a row; `place` counts through all pages. */
+  children: (row: Row, place: number) => ReactNode
+}) {
+  const { rows, size = 50 } = props
+  const [wanted, setWanted] = useState(1)
+  // There can be fewer rows than a moment ago.
+  const page = Math.min(wanted, Math.max(1, Math.ceil(rows.length / size)))
+  const first = (page - 1) * size
+  return (
+    <>
+      {/* With a key of its own, each page starts at its top. */}
+      <div key={page} className={props.className} style={props.style}>
+        {rows.slice(first, first + size).map((row, i) => props.children(row, first + i))}
+      </div>
+      <Pagination
+        current={page}
+        pageSize={size}
+        total={rows.length}
+        onChange={setWanted}
+        showSizeChanger={false}
+        hideOnSinglePage
+        align="end"
+        style={{ marginTop: 12 }}
+      />
+    </>
   )
 }
 
@@ -91,6 +150,9 @@ const FIELDS: Record<string, string[]> = {
   port_invalid: ['port'],
   dest_invalid: ['dest'],
   key_invalid: ['private_key'],
+  obfs_invalid: ['obfs'],
+  exit_invalid: ['host'],
+  exit_known: ['host'],
   password_short: ['new_password'],
   password_wrong: ['current_password'],
   code: ['code'],
@@ -428,12 +490,34 @@ export const toPicker = (unix: number): Dayjs => dayjs(at(unix).format('YYYY-MM-
 export const fromPicker = (value: Dayjs): number =>
   dayjs.utc(value.format('YYYY-MM-DDTHH:mm:ss')).unix() - locale.offset * 60
 
+export const PROTOCOLS: Record<Protocol, string> = { vless: 'VLESS', hysteria2: 'Hysteria2' }
+
+export const ProtocolTag = ({ protocol }: { protocol: Protocol }) => (
+  <Tag variant="filled" color={protocol === 'vless' ? 'blue' : 'purple'} style={{ marginInlineEnd: 0 }}>
+    {PROTOCOLS[protocol]}
+  </Tag>
+)
+
 /** Inbounds to choose from, by server. */
 export function inboundOptions(inbounds: Inbound[] = []) {
   return inbounds.map((i) => ({
     value: i.id,
-    label: `${i.node_name}${i.remark ? ` · ${i.remark}` : ''} · ${i.port}`,
+    label: `${i.node_name}${i.remark ? ` · ${i.remark}` : ''} · ${PROTOCOLS[i.protocol]} ${i.port}`,
   }))
+}
+
+export const countModeName = (mode: CountMode): string =>
+  ({ both: t('Upload + download'), down: t('Download only'), up: t('Upload only') })[mode]
+
+/** For plans and customers, who follow the settings unless something else is chosen. */
+export function countModeOptions(general: CountMode | undefined) {
+  return [
+    {
+      value: '',
+      label: general ? t('As in the settings ({mode})', { mode: countModeName(general) }) : t('As in the settings'),
+    },
+    ...(['both', 'down', 'up'] as const).map((value) => ({ value, label: countModeName(value) })),
+  ]
 }
 
 export function resetOptions() {
@@ -445,7 +529,7 @@ export function resetOptions() {
   ]
 }
 
-export function Discouraged(props: { apple: boolean; port: boolean }) {
+export function Discouraged(props: { apple: boolean; port: boolean; /** Leads to better choices. */ onChoose?: () => void }) {
   if (!props.apple && !props.port) return null
   return (
     <Alert
@@ -453,12 +537,23 @@ export function Discouraged(props: { apple: boolean; port: boolean }) {
       showIcon
       style={{ marginBottom: 16 }}
       title={t('Xray itself warns that this raises the risk of the IP address being blocked in China')}
-      description={[
-        props.apple && t('Destinations of Apple, iCloud and Microsoft are watched more closely.'),
-        props.port && t('Sites use port 443; another port stands out.'),
-      ]
-        .filter(Boolean)
-        .join(' ')}
+      description={
+        <>
+          {[
+            props.apple && t('Destinations of Apple, iCloud and Microsoft are watched more closely.'),
+            props.port && t('Sites use port 443; another port stands out.'),
+          ]
+            .filter(Boolean)
+            .join(' ')}
+          {props.apple && props.onChoose && (
+            <div style={{ marginTop: 8 }}>
+              <Button size="small" onClick={props.onChoose}>
+                {t('Show recommended sites')}
+              </Button>
+            </div>
+          )}
+        </>
+      }
     />
   )
 }

@@ -2,11 +2,13 @@
 //! certificate renewal and cleaning up.
 
 use super::{
-    App, backup, certs, customers, import,
+    App, addresses, backup, certs, customers,
+    exits::checks,
+    import,
     live::lock,
-    nodes::OFFLINE_AFTER,
+    nodes::{self, OFFLINE_AFTER},
     settings::{TlsMode, secret, set_secret},
-    telegram,
+    telegram, updates,
 };
 use crate::util::now;
 use anyhow::Result;
@@ -114,8 +116,30 @@ async fn minutely(app: &Arc<App>) -> Result<()> {
             })
             .await?;
     }
+    look_after_exits(app).await?;
+    updates::update_all(app).await?;
     follow_certificate_files(app).await?;
     daily(app).await
+}
+
+/// Has servers check the exits their customers leave through, and tells the admins what changed.
+async fn look_after_exits(app: &Arc<App>) -> Result<()> {
+    let able = checks::able(app).await?;
+    let (mut jobs, news) = app
+        .db
+        .call(move |db| Ok((checks::due(db, &able, now())?, checks::news(db, now())?)))
+        .await?;
+    {
+        // A dead exit takes its time. Nobody asks again before the answer is there.
+        let checking = lock(&app.live.checking);
+        for job in &mut jobs {
+            job.exits.retain(|e| !checking.contains_key(&e.id));
+        }
+    }
+    jobs.retain(|j| !j.exits.is_empty());
+    checks::start(app, jobs);
+    telegram::exits_changed(app, &news);
+    Ok(())
 }
 
 async fn daily(app: &Arc<App>) -> Result<()> {
@@ -148,16 +172,25 @@ async fn daily(app: &Arc<App>) -> Result<()> {
     }
     if (9..21).contains(&hour) {
         telegram::remind(app).await?;
+        telegram::exits_ending(app).await?;
     }
     Ok(())
 }
 
 async fn housekeeping(app: &Arc<App>) -> Result<()> {
     import::clean_up(&app.dir);
+    addresses::check(app).await?;
+    let needed: Vec<i64> = lock(&app.places)
+        .iter()
+        .filter(|(_, place)| place.keeps_previous())
+        .map(|(id, _)| *id)
+        .collect();
     let settings = app.settings();
     let (at, day, hour) = (now(), settings.day(now()), settings.hour(now()));
     app.db
         .call(move |db| {
+            nodes::retire_due(db, &needed, at)?;
+            db.execute("DELETE FROM exit_checks WHERE checked_at < ?1", [at - 7 * 86400])?;
             db.execute("DELETE FROM usage_daily WHERE day < ?1", [day - 400])?;
             db.execute("DELETE FROM usage_hourly WHERE hour < ?1", [hour - 90 * 24])?;
             db.execute("DELETE FROM user_ips WHERE last_at < ?1", [at - 30 * 86400])?;

@@ -4,7 +4,7 @@ use super::{DONE, Json, Path, Query, Shared, Who, csv};
 use crate::{
     panel::{
         App,
-        customers::{self, ResetPeriod, plan_from_row},
+        customers::{self, CountMode, ResetPeriod, plan_from_row},
         db::is_duplicate,
         error::{ApiError, ApiResult, bad, not_found},
         settings::Settings,
@@ -71,6 +71,8 @@ struct PlanInput {
     duration_days: i64,
     #[serde(default)]
     reset_period: ResetPeriod,
+    /// Which traffic counts; none means as in the settings.
+    count_mode: Option<CountMode>,
     #[serde(default)]
     ip_limit: i64,
     all_inbounds: bool,
@@ -117,7 +119,8 @@ fn save_plan(db: &mut Connection, id: Option<i64>, input: &PlanInput) -> ApiResu
     let changed = tx
         .execute(
             "UPDATE plans SET name = ?2, price_cents = ?3, quota_bytes = ?4, duration_days = ?5,
-                reset_period = ?6, ip_limit = ?7, all_inbounds = ?8, enabled = ?9, note = ?10
+                reset_period = ?6, ip_limit = ?7, all_inbounds = ?8, enabled = ?9, note = ?10,
+                count_mode = ?11
              WHERE id = ?1",
             params![
                 id,
@@ -130,6 +133,7 @@ fn save_plan(db: &mut Connection, id: Option<i64>, input: &PlanInput) -> ApiResu
                 input.all_inbounds,
                 input.enabled,
                 input.note.trim(),
+                input.count_mode,
             ],
         )
         .map_err(duplicate)?;
@@ -408,6 +412,7 @@ mod tests {
             quota_bytes: 0,
             duration_days: 30,
             reset_period: ResetPeriod::Monthly,
+            count_mode: Some(CountMode::Down),
             ip_limit: 0,
             all_inbounds: false,
             inbound_ids: vec![2, 99],

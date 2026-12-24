@@ -1,5 +1,6 @@
 //! The panel: admin interface, agent API, subscriptions and everything behind them.
 
+mod addresses;
 mod agent_api;
 mod api;
 pub mod auth;
@@ -11,6 +12,7 @@ mod deploy;
 mod desired;
 mod devices;
 mod error;
+mod exits;
 mod import;
 mod inbounds;
 mod jobs;
@@ -24,6 +26,7 @@ mod subscription;
 mod telegram;
 mod traffic;
 mod ui;
+mod updates;
 
 use crate::{
     shared::{Action, DesiredState},
@@ -84,6 +87,12 @@ pub struct App {
     own_pin: String,
     /// Nodes reported as offline, and since when.
     down: Mutex<HashMap<i64, i64>>,
+    /// Where the domains of the nodes lead.
+    places: Mutex<HashMap<i64, addresses::Place>>,
+    /// Where the panel's own name leads, for a domain that is to lead there as well.
+    own_ip: Mutex<Option<IpAddr>>,
+    /// When the panel last tried to update the agent of a node by itself.
+    agent_updates: Mutex<HashMap<i64, i64>>,
     started_at: i64,
     stopping: CancellationToken,
     restart: std::sync::atomic::AtomicBool,
@@ -187,6 +196,9 @@ impl App {
             certificate: Mutex::new(info),
             own_pin,
             down: Mutex::default(),
+            places: Mutex::default(),
+            own_ip: Mutex::default(),
+            agent_updates: Mutex::default(),
             started_at: now(),
             stopping: CancellationToken::new(),
             restart: false.into(),
@@ -296,10 +308,13 @@ impl App {
         });
     }
 
-    async fn desired_state(&self, node_id: i64) -> Result<DesiredState> {
+    /// What a node should be running, as far as its agent understands it.
+    async fn desired_state(&self, node_id: i64, level: u32) -> Result<DesiredState> {
         let settings = self.settings();
         let refused = lock(&self.live.devices).refusals();
-        self.db.call(move |db| desired::desired_state(db, &settings, refused, node_id, now())).await
+        self.db
+            .call(move |db| desired::desired_state(db, &settings, refused, node_id, level, now()))
+            .await
     }
 
     /// Asks a node to do something and waits for its answer.
@@ -396,7 +411,7 @@ pub struct NewNode {
     pub pin: String,
 }
 
-/// Adds a server with a default inbound, for use from the command line.
+/// Adds a server with the default inbounds, for use from the command line.
 pub async fn add_node(app: &App, name: String) -> Result<NewNode> {
     let token = app
         .db
@@ -404,9 +419,10 @@ pub async fn add_node(app: &App, name: String) -> Result<NewNode> {
             let tx = db.transaction()?;
             let node = nodes::NodeInput { name, ..Default::default() };
             let node_id = nodes::save(&tx, None, &node, now())?;
-            let inbound = inbounds::InboundInput { node_id, ..Default::default() };
-            inbounds::save(&tx, None, &inbound, now())?;
-            let (token, _) = nodes::new_join_token(&tx, node_id, now())?;
+            for inbound in inbounds::defaults(node_id) {
+                inbounds::save(&tx, None, &inbound, now())?;
+            }
+            let token = nodes::install_token(&tx, node_id, false)?;
             tx.commit()?;
             Ok(token)
         })

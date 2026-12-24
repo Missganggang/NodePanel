@@ -3,13 +3,15 @@ import { Alert, App, Button, Empty, Form, Input, InputNumber, Radio, Select, Swi
 import { useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useMe } from '../App'
-import { type Plan, api } from '../api'
+import { type CountMode, type Plan, api } from '../api'
 import {
   Hint,
   Limit,
   Page,
   Sheet,
   Waiting,
+  countModeName,
+  countModeOptions,
   inboundOptions,
   resetOptions,
   useAction,
@@ -72,6 +74,7 @@ export function Plans() {
                     · {resetOptions().find((o) => o.value === p.reset_period)?.label.toLowerCase()}
                   </span>
                 )}
+                {p.count_mode && <div className="soft">{countModeName(p.count_mode)}</div>}
               </dd>
               <dt>{t('Devices')}</dt>
               <dd>{p.ip_limit || t('No limit')}</dd>
@@ -120,6 +123,7 @@ interface Fields {
   quota: number
   duration_days: number
   reset_period: Plan['reset_period']
+  count_mode: CountMode | ''
   ip_limit: number
   all_inbounds: boolean
   inbound_ids: number[]
@@ -143,6 +147,7 @@ function PlanForm({ plan, onClose }: { plan?: Plan; onClose: () => void }) {
       quota_bytes: Math.round((f.quota ?? 0) * GB),
       duration_days: f.duration_days ?? 0,
       reset_period: f.reset_period,
+      count_mode: f.count_mode || null,
       ip_limit: f.ip_limit ?? 0,
       all_inbounds: f.all_inbounds,
       inbound_ids: f.inbound_ids ?? [],
@@ -169,11 +174,17 @@ function PlanForm({ plan, onClose }: { plan?: Plan; onClose: () => void }) {
         layout="vertical"
         initialValues={
           plan
-            ? { ...plan, price: plan.price_cents / 100, quota: plan.quota_bytes / GB }
+            ? {
+                ...plan,
+                price: plan.price_cents / 100,
+                quota: plan.quota_bytes / GB,
+                count_mode: plan.count_mode ?? '',
+              }
             : {
                 quota: 100,
                 duration_days: 30,
                 reset_period: 'never',
+                count_mode: '',
                 ip_limit: 0,
                 all_inbounds: true,
                 inbound_ids: [],
@@ -217,6 +228,9 @@ function PlanForm({ plan, onClose }: { plan?: Plan; onClose: () => void }) {
             <Select options={resetOptions()} />
           </Form.Item>
         </div>
+        <Form.Item name="count_mode" label={t('What counts')}>
+          <Select options={countModeOptions(me.count_mode)} />
+        </Form.Item>
         <Form.Item
           name="ip_limit"
           label={t('Devices at the same time')}

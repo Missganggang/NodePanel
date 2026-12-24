@@ -8,8 +8,8 @@ use tokio::time::timeout;
 
 /// The version NodePanel was tested with. New installs use it until an admin picks another.
 pub const DEFAULT_VERSION: &str = "26.12.22";
-/// The oldest one that can say who is online, which device limits need.
-pub const OLDEST_VERSION: &str = "26.3.27";
+/// The oldest one that can tell the links of a customer apart in Hysteria2, which exits need.
+pub const OLDEST_VERSION: &str = "26.10.21";
 
 /// Checksums of the default version, so a tampered download is refused even if the checksum file
 /// next to it was tampered with too.

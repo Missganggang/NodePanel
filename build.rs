@@ -8,6 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "app/stats/command/command.proto",
             "app/router/command/command.proto",
             "proxy/vless/account.proto",
+            "proxy/hysteria/account/config.proto",
         ],
         ["proto"],
     )?;

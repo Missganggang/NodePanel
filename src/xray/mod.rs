@@ -1,5 +1,6 @@
 pub mod api;
 pub mod config;
+pub mod exits;
 pub mod keys;
 pub mod release;
 

@@ -394,7 +394,7 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0}dt{color:va
 .bar rect:last-child{fill:var(--main)}.bar.high rect:last-child{fill:#dc3c3d}.hint{color:var(--soft);font-size:14px;margin:0 0 12px}.last{margin:12px 0 0}\
 .qr{text-align:center;margin:12px 0}.qr svg{width:220px;height:220px;background:#fff;border-radius:8px}.copy{display:flex;gap:8px}\
 input{flex:1;min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:14px monospace}\
-button{padding:9px 14px;border:0;border-radius:8px;background:var(--main);color:#fff;font:inherit;font-size:14px;cursor:pointer}\
+button{flex:none;padding:9px 14px;border:0;white-space:nowrap;border-radius:8px;background:var(--main);color:#fff;font:inherit;font-size:14px;cursor:pointer}\
 .apps{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.apps a{padding:7px 12px;border:1px solid var(--line);border-radius:8px;color:var(--main);text-decoration:none;font-size:14px}\
 summary{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;cursor:pointer}summary span{overflow-wrap:anywhere}\
 details+details{border-top:1px solid var(--line)}a{color:var(--main)}";

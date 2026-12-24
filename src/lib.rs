@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod panel;
+mod quic;
 pub mod shared;
 pub mod target;
 pub mod tls;

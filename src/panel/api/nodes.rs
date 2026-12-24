@@ -3,11 +3,13 @@
 use super::{DONE, Json, Path, Query, Shared, Who};
 use crate::{
     panel::{
-        App, deploy,
+        App, addresses, deploy,
         desired::user_key,
         error::{ApiResult, bad},
         inbounds::{self, InboundInput},
-        nodes::{self, Node, NodeInput},
+        live::lock,
+        nodes::{self, NodeInput},
+        updates,
     },
     shared::{Action, RoutingSpec, customer_in_log},
     util::now,
@@ -27,6 +29,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/nodes", get(list).post(create))
         .route("/nodes/{id}", put(update).delete(remove))
         .route("/nodes/{id}/join", post(join))
+        .route("/nodes/{id}/place", post(place))
+        .route("/nodes/{id}/retire", post(retire))
         .route("/nodes/{id}/restart", post(restart))
         .route("/nodes/{id}/logs", get(logs))
         .route("/nodes/{id}/upgrade", post(upgrade))
@@ -35,16 +39,29 @@ pub fn router() -> Router<Arc<App>> {
         .route("/deploys/{id}", get(deploy_progress))
 }
 
-async fn list(axum::extract::State(app): Shared) -> ApiResult<Json<Vec<Node>>> {
+async fn list(axum::extract::State(app): Shared) -> ApiResult<Json<Vec<Value>>> {
     let settings = app.settings();
-    Ok(Json(app.db.call(move |db| nodes::list(db, &settings, now())).await?))
+    let nodes = app.db.call(move |db| nodes::list(db, &settings, now())).await?;
+    let places = lock(&app.places);
+    let own_ip = *lock(&app.own_ip);
+    let with_place = |node: nodes::Node| {
+        let mut value = serde_json::to_value(&node)?;
+        value["place"] = serde_json::to_value(places.get(&node.id))?;
+        // Only the server next to a panel with a name has none by itself.
+        if let Some(ip) = own_ip.filter(|_| node.ip.is_empty() && node.state != "new") {
+            value["ip"] = ip.to_string().into();
+        }
+        Ok(value)
+    };
+    Ok(Json(nodes.into_iter().map(with_place).collect::<anyhow::Result<_>>()?))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NewNode {
     node: NodeInput,
-    /// Usually a server gets its inbound right away.
-    inbound: Option<InboundInput>,
+    /// Its listeners; without a word about them the usual ones.
+    inbounds: Option<Vec<InboundInput>>,
 }
 
 async fn create(
@@ -58,7 +75,7 @@ async fn create(
         .call(move |db| {
             let tx = db.transaction()?;
             let id = nodes::save(&tx, None, &new.node, now())?;
-            if let Some(mut inbound) = new.inbound {
+            for mut inbound in new.inbounds.unwrap_or_else(|| inbounds::defaults(id).into()) {
                 inbound.node_id = id;
                 inbounds::save(&tx, None, &inbound, now())?;
             }
@@ -66,6 +83,7 @@ async fn create(
             Ok(id)
         })
         .await?;
+    addresses::check_soon(&app);
     app.audit(&who, "node.create", name);
     Ok(Json(json!({ "id": id })))
 }
@@ -89,6 +107,7 @@ async fn update(
             blocked_ips: vec![],
             custom_outbounds: input.custom_outbounds.clone(),
             custom_rules: input.custom_rules.clone(),
+            shut_out: vec![],
         };
         app.command(id, Action::TestRouting { routing }, Duration::from_secs(20)).await.map_err(
             |e| if e.code == "node_failed" { bad("routing_invalid", e.message) } else { e },
@@ -97,6 +116,7 @@ async fn update(
     let name = input.name.trim().to_string();
     app.db.call(move |db| Ok(nodes::save(db, Some(id), &input, now())?)).await?;
     app.changed();
+    addresses::check_soon(&app);
     app.audit(&who, "node.update", name);
     DONE
 }
@@ -121,25 +141,45 @@ async fn remove(
 struct JoinOptions {
     #[serde(default = "yes")]
     bbr: bool,
+    /// Another command instead of the one so far, which then no longer works.
+    #[serde(default)]
+    renew: bool,
 }
 
 fn yes() -> bool {
     true
 }
 
+/// The install command, always the same for the same server.
 async fn join(
     axum::extract::State(app): Shared,
     axum::Extension(who): Who,
     Path(id): Path<i64>,
     Json(options): Json<JoinOptions>,
 ) -> ApiResult<Json<Value>> {
-    let (token, expires_at) =
-        app.db.call(move |db| Ok(nodes::new_join_token(db, id, now())?)).await?;
-    app.audit(&who, "node.install_command", nodes::name(&app, id).await?);
-    Ok(Json(json!({
-        "command": nodes::install_command(&app, &token, options.bbr),
-        "expires_at": expires_at,
-    })))
+    let token = app.db.call(move |db| Ok(nodes::install_token(db, id, options.renew)?)).await?;
+    if options.renew {
+        app.audit(&who, "node.install_command", nodes::name(&app, id).await?);
+    }
+    Ok(Json(json!({ "command": nodes::install_command(&app, &token, options.bbr) })))
+}
+
+/// Looks again where the server's domain leads.
+async fn place(axum::extract::State(app): Shared, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let place = addresses::check_one(&app, id).await?;
+    Ok(Json(json!({ "place": place })))
+}
+
+/// Stops the machine that was this server before.
+async fn retire(
+    axum::extract::State(app): Shared,
+    axum::Extension(who): Who,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    app.db.call(move |db| nodes::retire(db, id, now())).await?;
+    app.changed();
+    app.audit(&who, "node.retire", nodes::name(&app, id).await?);
+    DONE
 }
 
 async fn restart(
@@ -201,14 +241,8 @@ async fn upgrade(
     axum::Extension(who): Who,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    let settings = app.settings();
-    let node = app.db.call(move |db| Ok(nodes::get(db, &settings, id, now())?)).await?;
-    let agent = node.status.map(|s| s.agent).filter(|a| !a.os.is_empty()).ok_or_else(|| {
-        bad("node_silent", "This server has not reported yet. Please try again in a few seconds.")
-    })?;
-    let (_, sha256) = app.programs.read(&agent.os, &agent.arch).await?;
-    app.command(id, Action::UpgradeAgent { sha256 }, Duration::from_secs(120)).await?;
-    app.audit(&who, "node.upgrade", node.name);
+    let name = updates::update(&app, id).await?;
+    app.audit(&who, "node.upgrade", name);
     DONE
 }
 

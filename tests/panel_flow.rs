@@ -2,6 +2,7 @@
 //! through the same addresses the web interface and customers' apps use.
 
 mod common;
+mod socks;
 
 use common::{telegram::Telegram, *};
 use nodepanel::{
@@ -11,6 +12,7 @@ use nodepanel::{
 };
 use reqwest::Method;
 use serde_json::{Value, json};
+use socks::Socks;
 use std::{path::Path, time::Duration};
 use tokio::task::JoinHandle;
 
@@ -140,9 +142,23 @@ impl Panel {
         let new = json!({
             // The tests' "internet" is this machine, which is a private address.
             "node": { "name": name, "address": lan_ip().to_string(), "block_private": false },
-            "inbound": { "port": port, "dest": decoy.to_string(), "server_names": ["decoy.example"] },
+            "inbounds": [
+                { "port": port, "dest": decoy.to_string(), "server_names": ["decoy.example"] },
+                { "protocol": "hysteria2", "port": port, "dest": "decoy.example" },
+            ],
         });
         let id = self.post("nodes", new).await["id"].as_i64().unwrap();
+        self.install(xray, name, id).await
+    }
+
+    /// Runs a server's install command on a new machine, as far as the panel can tell.
+    async fn install(&self, xray: &Path, name: &str, id: i64) -> Node {
+        let (url, token, pin) = self.command(id).await;
+        self.join(xray, name, id, &url, (&token, pin)).await
+    }
+
+    /// What a server's install command contains: address, token and key.
+    async fn command(&self, id: i64) -> (String, String, String) {
         let command = self.post(&format!("nodes/{id}/join"), json!({})).await;
         let command = command["command"].as_str().unwrap().to_string();
         assert!(command.starts_with("curl -fsSLk --pinnedpubkey 'sha256//"), "{command}");
@@ -153,11 +169,20 @@ impl Panel {
         let pin = part("sha256//", "'");
         let (url, token) =
             (format!("https:{}", part("'https:", "/install/")), part("/install/", "'"));
+        (url, token, pin)
+    }
 
+    async fn join(
+        &self,
+        xray: &Path,
+        name: &str,
+        id: i64,
+        url: &str,
+        (token, pin): (&str, String),
+    ) -> Node {
         let dir = TempDir::new("agent");
         install_xray(xray, &dir.0);
-        agent::join(&dir.0, &url, &token, Some(pin)).await.unwrap();
-        assert!(agent::join(&dir.0, &url, &token, None).await.is_err(), "a token works once");
+        agent::join(&dir.0, url, token, Some(pin)).await.unwrap();
         let path = dir.0.clone();
         let task = tokio::spawn(async move { drop(agent::run(path).await.unwrap()) });
         let node = Node { id, dir, task };
@@ -184,27 +209,41 @@ impl Panel {
         self.get(&format!("customers/{id}")).await
     }
 
-    /// Connects a device with what the customer's app finds at the subscription address.
-    async fn device(&self, xray: &Path, customer: &Value) -> Device {
+    /// What a customer's app finds at the subscription address.
+    async fn links(&self, customer: &Value) -> Vec<String> {
         let url = customer["sub_url"].as_str().unwrap();
-        let links = self
-            .http
-            .get(format!("{url}?format=links"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        let link = links.lines().next().expect("a server in the subscription");
-        let field = |name: &str| {
-            let rest = &link[link.find(&format!("{name}=")).unwrap() + name.len() + 1..];
-            rest.split(['&', '#']).next().unwrap().to_string()
-        };
-        let uuid = link["vless://".len()..].split('@').next().unwrap().to_string();
-        let port = link.split('?').next().unwrap().rsplit(':').next().unwrap().parse().unwrap();
-        let user = UserSpec { key: String::new(), uuid };
-        Device::connect_with(xray, port, &field("pbk"), &field("sid"), &user).await
+        let reply = self.http.get(format!("{url}?format=links")).send().await.unwrap();
+        reply.text().await.unwrap().lines().map(String::from).collect()
+    }
+
+    async fn device(&self, xray: &Path, customer: &Value) -> Device {
+        let links = self.links(customer).await;
+        connect(xray, links.first().expect("a server in the subscription")).await
+    }
+}
+
+/// Connects a device with nothing but a link.
+async fn connect(xray: &Path, link: &str) -> Device {
+    let field = |name: &str| {
+        let start = link.find(&format!("{name}="))? + name.len() + 1;
+        link[start..].split(['&', '#']).next()
+    };
+    let (kind, rest) = link.split_once("://").unwrap();
+    let (uuid, rest) = rest.split_once('@').unwrap();
+    let place = rest.split(['?', '/']).next().unwrap();
+    let port = place.rsplit(':').next().unwrap().parse().unwrap();
+    let user = UserSpec { key: String::new(), uuid: uuid.into() };
+    match kind {
+        "vless" => {
+            let (key, short_id) = (field("pbk").unwrap(), field("sid").unwrap());
+            Device::connect_with(xray, port, key, short_id, &user).await
+        }
+        "hysteria2" => {
+            assert_eq!((field("sni"), field("insecure")), (Some("decoy.example"), Some("1")));
+            let obfs = field("obfs-password").unwrap_or_default();
+            Device::connect_hysteria(xray, port, field("pinSHA256").unwrap(), obfs, &user).await
+        }
+        _ => panic!("{link}"),
     }
 }
 
@@ -311,6 +350,202 @@ async fn a_customer_from_sign_up_to_renewal() {
     assert_eq!((status, &reply["stopped"]), (200, &json!(true)));
     assert!(!node.dir.0.join("agent.json").exists());
     panel.wait_for("the server to stop", async || !phone.works(origin).await).await;
+}
+
+/// The main thing: SOCKS5 servers go in, addresses for customers come out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_socks_servers_becomes_customers_with_an_address_of_their_own() {
+    let Some(xray) = xray() else { return };
+    let (decoy, panel) = (decoy_site().await, Panel::start().await);
+    // Seen from the site, everyone leaves from an address of their own.
+    let site = origin_at([127, 0, 0, 1].into()).await;
+    let one = Socks::start("user-1", "p:w@1", [127, 0, 0, 11], true).await;
+    let two = Socks::start("user-2", "secret", [127, 0, 0, 12], true).await;
+    let node = panel.add_node(&xray, "Tokyo", free_port(), decoy).await;
+
+    let text = format!(
+        "127.0.0.1:{}:user-1:p:w@1\nnonsense\nsocks5://user-2:secret@127.0.0.1:{}#Home",
+        one.port, two.port
+    );
+    let lines = panel.post("exits/parse", json!({ "text": text })).await;
+    assert_eq!(lines[1], json!({ "line": 2, "problem": "format" }));
+    let servers =
+        [&lines[0], &lines[2]].map(|l| json!({ "server": l["server"], "name": l["name"] }));
+    let exits = panel.post("exits", json!({ "servers": servers, "note": "rented" })).await;
+    let exits: Vec<i64> = serde_json::from_value(exits["ids"].clone()).unwrap();
+    let new = json!({
+        "customer": { "quota_bytes": 10_000_000 },
+        "each": [{ "name": "Anna", "exit_id": exits[0] }, { "name": "Ben", "exit_id": exits[1] }],
+    });
+    let ids: Vec<i64> =
+        serde_json::from_value(panel.post("customers", new).await["ids"].clone()).unwrap();
+
+    // Each gets a VLESS address, a Hysteria2 address and a subscription link.
+    let all = panel.post("customers/addresses", json!({ "ids": ids })).await;
+    let mut devices = vec![];
+    for (of, seen_as) in [(&all[0], "127.0.0.11"), (&all[1], "127.0.0.12")] {
+        let links: Vec<&str> =
+            of["links"].as_array().unwrap().iter().map(|l| l["url"].as_str().unwrap()).collect();
+        assert_eq!(panel.links(of).await, links);
+        assert_eq!(links.len(), 2);
+        assert!(links[0].starts_with("vless://") && links[1].starts_with("hysteria2://"));
+        for link in links {
+            let device = connect(&xray, link).await;
+            panel.wait_for("the exit", async || device.seen_as(site).await == seen_as).await;
+            devices.push(device);
+        }
+    }
+    let names = ["Exit 1 · Tokyo", "Exit 1 · Tokyo HY2", "Home · Tokyo", "Home · Tokyo HY2"];
+    let found =
+        [&all[0]["links"][0], &all[0]["links"][1], &all[1]["links"][0], &all[1]["links"][1]];
+    assert_eq!(found.map(|l| l["name"].as_str().unwrap()), names);
+    let whole = all.to_string();
+    assert!(!whole.contains("127.0.0.1") && !whole.contains("user-1"), "{whole}");
+
+    // Another server behind Anna's exit: the same links, now with its address.
+    let three = Socks::start("user-3", "x", [127, 0, 0, 13], true).await;
+    let server =
+        json!({ "host": "127.0.0.1", "port": three.port, "username": "user-3", "password": "x" });
+    let swap = json!({ "ids": [exits[0]], "servers": [{ "server": server }] });
+    panel.post("exits/replace", swap).await;
+    for device in &devices[..2] {
+        panel.wait_for("the new exit", async || device.seen_as(site).await == "127.0.0.13").await;
+    }
+    let again = panel.post("customers/addresses", json!({ "ids": [ids[0]] })).await;
+    assert_eq!(again[0]["links"], all[0]["links"]);
+
+    // Anna gets Ben's as a second one. It is a link of its own and leaves the first alone.
+    let mut anna = panel.customer(ids[0]).await;
+    assert_eq!(anna["lines"], json!([{ "slot": 1, "exit_id": exits[0] }]));
+    let input = json!({
+        "name": "Anna", "quota_bytes": 10_000_000,
+        "lines": [{ "slot": 1, "exit_id": exits[0] }, { "slot": null, "exit_id": exits[1] }],
+    });
+    panel.put(&format!("customers/{}", ids[0]), input).await;
+    anna = panel.customer(ids[0]).await;
+    let links = panel.links(&anna).await;
+    assert_eq!((links.len(), &links[..2]), (4, &panel.links(&all[0]).await[..2]));
+    let second = connect(&xray, &links[3]).await;
+    panel.wait_for("the second exit", async || second.seen_as(site).await == "127.0.0.12").await;
+    assert_eq!(devices[0].seen_as(site).await, "127.0.0.13");
+
+    // Switched off, Ben's exit takes everything along that leads there. Nothing goes past it.
+    let off = json!({
+        "name": "Home", "enabled": false,
+        "server": { "host": "127.0.0.1", "port": two.port, "username": "user-2", "password": "secret" },
+    });
+    panel.put(&format!("exits/{}", exits[1]), off).await;
+    panel
+        .wait_for("the end of the exit", async || {
+            second.seen_as(site).await.is_empty() && devices[2].seen_as(site).await.is_empty()
+        })
+        .await;
+    assert_eq!(panel.links(&all[1]).await.len(), 1, "a line that tells Ben why");
+    assert_eq!(panel.links(&anna).await.len(), 2);
+
+    // What went through is known for each exit, and one in use cannot be deleted.
+    panel
+        .wait_for("the traffic", async || {
+            let list = panel.get("exits").await;
+            let used = |e: &Value| e["down"].as_i64().unwrap() > 0;
+            list.as_array().unwrap().iter().all(used)
+        })
+        .await;
+    let list = panel.get("exits").await;
+    assert_eq!((&list[0]["title"], &list[0]["state"]), (&json!("Home"), &json!("off")));
+    assert_eq!(list[1]["customers"], json!([{ "id": ids[0], "name": "Anna" }]));
+    let deleted = panel.post("exits/delete", json!({ "ids": exits })).await;
+    assert_eq!(deleted, json!({ "deleted": 0, "in_use": 2 }));
+
+    // Someone who was here before gets an exit, too, and does not have to change anything.
+    let clara = panel.post("customers", json!({ "customer": { "name": "Clara" } })).await["ids"][0]
+        .as_i64()
+        .unwrap();
+    let before = panel.links(&panel.customer(clara).await).await;
+    let device = connect(&xray, &before[0]).await;
+    panel.wait_for("Clara", async || device.seen_as(site).await == "127.0.0.1").await;
+    let pairs = json!({ "pairs": [{ "exit_id": exits[0], "customer_id": clara }] });
+    panel.post("exits/assign", pairs).await;
+    panel.wait_for("her exit", async || device.seen_as(site).await == "127.0.0.13").await;
+    let known = |links: Vec<String>| -> Vec<String> {
+        links.iter().map(|l| l.split('#').next().unwrap().to_string()).collect()
+    };
+    let after = panel.links(&panel.customer(clara).await).await;
+    assert_eq!(known(after), known(before), "only the names in the app differ");
+    let figures = panel.get("exits/figures").await;
+    assert_eq!((&figures["total"], &figures["free"]), (&json!(2), &json!(0)));
+    let check = panel.post("inbounds/2/check", Value::Null).await;
+    assert_eq!((&check["ok"], &check["astray"]), (&json!(true), &json!(false)), "{check}");
+    // A domain that does not exist yet says nothing about the port.
+    let named = json!({ "name": "Tokyo", "address": "tokyo.invalid" });
+    panel.put(&format!("nodes/{}", node.id), named).await;
+    let check = panel.post("inbounds/2/check", Value::Null).await;
+    assert_eq!((&check["ok"], &check["astray"]), (&json!(true), &json!(true)), "{check}");
+    drop(node);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_command_works_again_and_a_renewed_one_replaces_it() {
+    let Some(xray) = xray() else { return };
+    let (decoy, origin, panel) = (decoy_site().await, origin().await, Panel::start().await);
+    let first = panel.add_node(&xray, "Tokyo", free_port(), decoy).await;
+    let id = panel.post("customers", json!({ "customer": { "name": "Ben" } })).await["ids"][0]
+        .as_i64()
+        .unwrap();
+    let laptop = panel.device(&xray, &panel.customer(id).await).await;
+    panel.wait_for("Ben's connection", async || laptop.works(origin).await).await;
+
+    // The machine is set up from scratch with the command from back then. The links stay.
+    first.task.abort();
+    let command = panel.post(&format!("nodes/{}/join", first.id), json!({})).await;
+    let second = panel.install(&xray, "Tokyo", first.id).await;
+    panel.wait_for("Ben's connection", async || laptop.works(origin).await).await;
+    assert_eq!(panel.post(&format!("nodes/{}/join", first.id), json!({})).await, command);
+    let renewed = panel.post(&format!("nodes/{}/join", first.id), json!({ "renew": true })).await;
+    assert_ne!(renewed, command);
+
+    // The panel heard from the first installation a moment ago, so this may as well be a second
+    // machine behind the same address. The first one goes on until somebody stops it.
+    let previous = panel.get("nodes").await[0]["previous"].clone();
+    assert!(previous["until"].as_i64().unwrap() > nodepanel::util::now() + 86400, "{previous}");
+    // Both are the panel's own machine and go by its address, although they came in from outside.
+    assert_eq!(previous["ip"], lan_ip().to_string());
+    let db = Db::open(&panel::db_path(&panel.dir.0)).unwrap();
+    let address = |db: &mut rusqlite::Connection| {
+        Ok(db.query_row("SELECT detected_ip FROM nodes", [], |r| r.get::<_, String>(0))?)
+    };
+    assert_eq!(db.call_sync(address).unwrap(), "");
+    second.task.abort();
+    let returned = tokio::spawn(agent::run(first.dir.0.clone()));
+    panel.wait_for("the first machine", async || laptop.works(origin).await).await;
+    panel.post(&format!("nodes/{}/retire", first.id), Value::Null).await;
+    let returned = tokio::time::timeout(Duration::from_secs(20), returned);
+    returned.await.expect("the agent goes on").unwrap().expect("the agent failed");
+    assert!(!first.dir.0.join("agent.json").exists());
+    assert_eq!(panel.get("nodes").await[0]["previous"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_panels_own_server_goes_the_short_way_and_knows_the_other_one() {
+    let Some(xray) = xray() else { return };
+    let panel = Panel::start().await;
+    let new = json!({ "node": { "name": "Server A" }, "inbounds": [] });
+    let id = panel.post("nodes", new).await["id"].as_i64().unwrap();
+    // The script notices where it runs, although it was asked for at the public address.
+    let (outside, token, pin) = panel.command(id).await;
+    let script = panel.http.get(format!("{outside}/install/{token}")).send().await.unwrap();
+    let script = script.text().await.unwrap();
+    let inside = outside.replace(&lan_ip().to_string(), "127.0.0.1");
+    assert!(script.contains(&format!("'{inside}'")) && !script.contains(&outside), "{script}");
+
+    // One day the panel may move to another machine. Then this agent has to find it there.
+    let node = panel.join(&xray, "Server A", id, &inside, (&token, pin)).await;
+    let known = async || {
+        let config = std::fs::read(node.dir.0.join("agent.json")).unwrap();
+        serde_json::from_slice::<Value>(&config).unwrap()["panel_urls"].clone()
+    };
+    let both = json!([inside, outside]);
+    panel.wait_for("the other address", async || known().await == both).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

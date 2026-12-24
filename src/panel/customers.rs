@@ -1,14 +1,16 @@
 //! Customers: what they may use, for how long, and what happens on renewal.
 
 use super::{
-    db::is_duplicate,
+    db::{is_duplicate, stored_as_text},
     error::{ApiResult, bad, not_found},
+    exits::{self, Line},
 };
 use crate::util::random_code;
 use anyhow::Result;
 use chrono::{DateTime, FixedOffset, Months, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub const DAY: i64 = 86400;
 
@@ -87,6 +89,30 @@ impl ResetPeriod {
     }
 }
 
+/// Which traffic uses up a quota.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountMode {
+    #[default]
+    Both,
+    /// What the customer receives.
+    Down,
+    /// What the customer sends.
+    Up,
+}
+
+stored_as_text!(CountMode { Both = "both", Down = "down", Up = "up" });
+
+impl CountMode {
+    pub fn of(self, up: i64, down: i64) -> i64 {
+        match self {
+            Self::Both => up + down,
+            Self::Down => down,
+            Self::Up => up,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Customer {
     pub id: i64,
@@ -97,6 +123,8 @@ pub struct Customer {
     pub enabled: bool,
     pub quota_bytes: i64,
     pub used_bytes: i64,
+    /// None means as in the settings.
+    pub count_mode: Option<CountMode>,
     pub total_up: i64,
     pub total_down: i64,
     pub expires_at: Option<i64>,
@@ -116,7 +144,7 @@ pub struct Customer {
 }
 
 pub const CUSTOMER_COLUMNS: &str = "u.id, u.name, u.uuid, u.sub_token, u.enabled, u.quota_bytes,
-    u.used_bytes, u.total_up, u.total_down, u.expires_at, u.start_days, u.reset_period,
+    u.used_bytes, u.count_mode, u.total_up, u.total_down, u.expires_at, u.start_days, u.reset_period,
     u.next_reset_at, u.ip_limit, u.plan_id, (SELECT name FROM plans WHERE id = u.plan_id) AS plan_name,
     u.access, u.group_name, u.contact, u.note, u.telegram_id, u.online_at, u.created_at";
 
@@ -132,6 +160,7 @@ impl Customer {
             enabled: r.get("enabled")?,
             quota_bytes: r.get("quota_bytes")?,
             used_bytes: r.get("used_bytes")?,
+            count_mode: r.get("count_mode")?,
             total_up: r.get("total_up")?,
             total_down: r.get("total_down")?,
             expires_at: r.get("expires_at")?,
@@ -182,6 +211,7 @@ pub struct Plan {
     pub quota_bytes: i64,
     pub duration_days: i64,
     pub reset_period: ResetPeriod,
+    pub count_mode: Option<CountMode>,
     pub ip_limit: i64,
     pub all_inbounds: bool,
     pub enabled: bool,
@@ -202,6 +232,7 @@ pub fn plan_from_row(r: &Row) -> rusqlite::Result<Plan> {
         quota_bytes: r.get("quota_bytes")?,
         duration_days: r.get("duration_days")?,
         reset_period: ResetPeriod::parse(&r.get::<_, String>("reset_period")?),
+        count_mode: r.get("count_mode")?,
         ip_limit: r.get("ip_limit")?,
         all_inbounds: r.get("all_inbounds")?,
         enabled: r.get("enabled")?,
@@ -222,10 +253,13 @@ pub struct CustomerInput {
     /// Start counting at first use instead of now.
     pub start_days: Option<i64>,
     pub reset_period: ResetPeriod,
+    pub count_mode: Option<CountMode>,
     pub ip_limit: i64,
     pub plan_id: Option<i64>,
     pub access: Option<String>,
     pub inbound_ids: Vec<i64>,
+    /// Where the customer's links leave; without it, that stays as it is.
+    pub lines: Option<Vec<Line>>,
     pub group_name: String,
     pub contact: String,
     pub note: String,
@@ -290,6 +324,22 @@ fn duplicate(error: rusqlite::Error) -> super::error::ApiError {
     error.into()
 }
 
+/// An id chosen by the admin. Servers do not look at its third group to recognise a customer, so
+/// two that differ only there would be one and the same.
+fn chosen_uuid(db: &Connection, text: &str, own: Option<i64>) -> ApiResult<String> {
+    let id = Uuid::parse_str(text).map_err(anyhow::Error::from)?.to_string();
+    let taken: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id IS NOT ?1
+            AND substr(uuid, 1, 14) = substr(?2, 1, 14) AND substr(uuid, 19) = substr(?2, 19))",
+        params![own, id],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Err(bad("uuid_taken", "Another customer already uses this UUID"));
+    }
+    Ok(id)
+}
+
 pub fn create(
     db: &Connection,
     input: &CustomerInput,
@@ -298,15 +348,15 @@ pub fn create(
 ) -> ApiResult<i64> {
     check(input)?;
     let uuid = match &input.uuid {
-        Some(u) => uuid::Uuid::parse_str(u).map_err(anyhow::Error::from)?.to_string(),
-        None => uuid::Uuid::new_v4().to_string(),
+        Some(text) => chosen_uuid(db, text, None)?,
+        None => exits::new_uuid().to_string(),
     };
     let access = input.access.as_deref().unwrap_or("all");
     db.execute(
         "INSERT INTO users (name, uuid, sub_token, enabled, quota_bytes, expires_at, start_days,
             reset_period, reset_anchor, next_reset_at, ip_limit, plan_id, access, group_name,
-            contact, note, telegram_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?9)",
+            contact, note, telegram_id, count_mode, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?9)",
         params![
             input.name.trim(),
             uuid,
@@ -326,11 +376,15 @@ pub fn create(
             input.contact.trim(),
             input.note.trim(),
             input.telegram_id,
+            input.count_mode,
         ],
     )
     .map_err(duplicate)?;
     let id = db.last_insert_rowid();
     set_access(db, id, access, &input.inbound_ids)?;
+    if let Some(lines) = &input.lines {
+        exits::set_lines(db, id, lines)?;
+    }
     Ok(id)
 }
 
@@ -345,7 +399,7 @@ pub fn update(
     let before = get(db, id, now)?;
     let access = input.access.as_deref().unwrap_or(&before.access);
     let uuid = match &input.uuid {
-        Some(u) => uuid::Uuid::parse_str(u).map_err(anyhow::Error::from)?.to_string(),
+        Some(text) => chosen_uuid(db, text, Some(id))?,
         None => before.uuid,
     };
     // Keep the running period unless its length changes.
@@ -362,7 +416,7 @@ pub fn update(
         "UPDATE users SET name = ?2, uuid = ?3, sub_token = ?4, enabled = ?5, quota_bytes = ?6,
             expires_at = ?7, start_days = ?8, reset_period = ?9, reset_anchor = ?10,
             next_reset_at = ?11, ip_limit = ?12, plan_id = ?13, access = ?14, group_name = ?15,
-            contact = ?16, note = ?17, telegram_id = ?18
+            contact = ?16, note = ?17, telegram_id = ?18, count_mode = ?19
          WHERE id = ?1",
         params![
             id,
@@ -383,10 +437,17 @@ pub fn update(
             input.contact.trim(),
             input.note.trim(),
             input.telegram_id,
+            input.count_mode,
         ],
     )
     .map_err(duplicate)?;
-    set_access(db, id, access, &input.inbound_ids)
+    set_access(db, id, access, &input.inbound_ids)?;
+    // Also without a change: the links have to go together with a new UUID.
+    let lines = match &input.lines {
+        Some(lines) => lines.clone(),
+        None => exits::lines(db, id)?,
+    };
+    exits::set_lines(db, id, &lines)
 }
 
 fn set_access(db: &Connection, id: i64, access: &str, inbound_ids: &[i64]) -> ApiResult<()> {
@@ -430,6 +491,7 @@ pub fn apply_plan(input: &mut CustomerInput, plan: &Plan, now: i64) {
     input.access = Some("plan".into());
     input.quota_bytes = plan.quota_bytes;
     input.reset_period = plan.reset_period;
+    input.count_mode = plan.count_mode;
     input.ip_limit = plan.ip_limit;
     if input.start_days.is_some() {
         input.start_days = (plan.duration_days > 0).then_some(plan.duration_days);
@@ -483,8 +545,10 @@ pub fn renew(
     )?;
     if let Some(plan) = &plan {
         db.execute(
-            "UPDATE users SET plan_id = ?2, access = 'plan', quota_bytes = ?3, ip_limit = ?4 WHERE id = ?1",
-            params![id, plan.id, plan.quota_bytes, plan.ip_limit],
+            "UPDATE users SET plan_id = ?2, access = 'plan', quota_bytes = ?3, ip_limit = ?4,
+                count_mode = ?5
+             WHERE id = ?1",
+            params![id, plan.id, plan.quota_bytes, plan.ip_limit, plan.count_mode],
         )?;
         db.execute("DELETE FROM user_inbounds WHERE user_id = ?1", [id])?;
         if plan.reset_period != customer.reset_period {
@@ -684,5 +748,10 @@ mod tests {
         ] {
             assert_eq!(create(&db, &other, 0, UTC()).unwrap_err().code, code);
         }
+        // For a server this is Anna as well.
+        let twin = Some("b831381d-6324-4002-ad4f-8cda48b30811".into());
+        let ben = CustomerInput { uuid: twin.clone(), sub_token: None, ..input("Ben") };
+        assert_eq!(create(&db, &ben, 0, UTC()).unwrap_err().code, "uuid_taken");
+        update(&db, 1, &CustomerInput { uuid: twin, ..input("Anna") }, 0, UTC()).unwrap();
     }
 }

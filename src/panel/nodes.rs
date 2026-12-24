@@ -9,18 +9,20 @@ use super::{
 use crate::{
     shared::{REPORT_INTERVAL_SECS, Report},
     util::{hash_token, now, random_token},
-    xray::config,
+    xray::{config, exits},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::IpAddr;
 
 /// A node counts as offline after missing three reports.
 pub const OFFLINE_AFTER: i64 = REPORT_INTERVAL_SECS as i64 * 3 + 5;
-/// Long enough to rent a server and come back, short enough that a leaked command is worthless.
-const JOIN_VALID: i64 = 24 * 3600;
-/// Where the secrets of servers are kept that do not know yet that they were deleted.
+/// How long a machine goes on after another one has taken its place. Customers whose apps still
+/// know the old address need some time to find the new one.
+const PREVIOUS_GOES_ON: i64 = 7 * 86400;
+/// Where the secrets of machines are kept that do not know yet that they are no longer needed.
 const REMOVED: &str = "removed_node:";
 
 #[derive(Debug, Serialize)]
@@ -33,6 +35,8 @@ pub struct Node {
     pub detected_ip: String,
     /// The address customers actually use, once it is known.
     pub host: String,
+    /// The address a domain of this server has to lead to; empty while nobody knows it.
+    pub ip: String,
     pub enabled: bool,
     pub sort: i64,
     pub traffic_rate: f64,
@@ -45,11 +49,19 @@ pub struct Node {
     /// `new` until an agent has joined, then `online` or `offline`.
     pub state: &'static str,
     pub seen_at: Option<i64>,
-    pub join_expires_at: Option<i64>,
     pub status: Option<Report>,
     pub inbounds: i64,
     pub traffic_today: i64,
     pub traffic_month: i64,
+    pub previous: Option<Previous>,
+}
+
+/// The machine that was this server before and still serves customers.
+#[derive(Debug, Serialize)]
+pub struct Previous {
+    pub ip: String,
+    pub until: i64,
+    pub seen_at: Option<i64>,
 }
 
 fn from_row(r: &Row, settings: &Settings, now: i64) -> rusqlite::Result<Node> {
@@ -62,7 +74,10 @@ fn from_row(r: &Row, settings: &Settings, now: i64) -> rusqlite::Result<Node> {
     // An agent without a detected address sits next to the panel.
     let own = if joined { settings.public_host.as_str() } else { "" };
     let host = [address.as_str(), &detected_ip, own].into_iter().find(|h| !h.is_empty());
+    let is_ip = |text: &&str| text.parse::<IpAddr>().is_ok();
+    let ip = [detected_ip.as_str(), own].into_iter().find(is_ip).unwrap_or_default().to_string();
     Ok(Node {
+        ip,
         id: r.get("id")?,
         name: r.get("name")?,
         host: host.unwrap_or_default().to_string(),
@@ -83,13 +98,20 @@ fn from_row(r: &Row, settings: &Settings, now: i64) -> rusqlite::Result<Node> {
             _ => "offline",
         },
         seen_at,
-        join_expires_at: r.get("join_expires_at")?,
         status: r
             .get::<_, Option<String>>("status")?
             .and_then(|text| serde_json::from_str(&text).ok()),
         inbounds: r.get("inbounds")?,
         traffic_today: r.get("traffic_today")?,
         traffic_month: r.get("traffic_month")?,
+        previous: match r.get("prev_until")? {
+            Some(until) => {
+                let ip: String = r.get("prev_ip")?;
+                let ip = if ip.is_empty() { settings.public_host.clone() } else { ip };
+                Some(Previous { ip, until, seen_at: r.get("prev_seen_at")? })
+            }
+            None => None,
+        },
     })
 }
 
@@ -212,6 +234,9 @@ fn check_routing(input: &NodeInput) -> ApiResult<()> {
             tag if tag == "api" || names.contains(&tag) => {
                 return invalid(format!("The tag \"{tag}\" is already in use"));
             }
+            tag if tag.starts_with(exits::PREFIX) => {
+                return invalid(format!("Tags that begin with \"{}\" are reserved", exits::PREFIX));
+            }
             tag => names.push(tag),
         }
     }
@@ -283,36 +308,151 @@ fn duplicate(error: rusqlite::Error) -> super::error::ApiError {
     error.into()
 }
 
-/// Creates a token that lets one server take this node's place. An agent that is already
-/// connected keeps working until the token is used.
-/// Deletes a server. If it could not be told, it is told when it comes back.
+/// Deletes a server. A machine that could not be told is told when it comes back.
 pub fn remove(db: &Connection, id: i64, told: bool, now: i64) -> Result<()> {
+    retire(db, id, now)?;
     let secret_hash: Option<Option<String>> = db
         .query_row("DELETE FROM nodes WHERE id = ?1 RETURNING secret_hash", [id], |r| r.get(0))
         .optional()?;
-    if let Some(Some(hash)) = secret_hash
-        && !told
-    {
-        set_secret(db, &format!("{REMOVED}{hash}"), &now.to_string())?;
+    match secret_hash.flatten() {
+        Some(hash) if !told => dismiss(db, &hash, now),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// From now on a machine hears that it is no longer needed, stops and forgets the panel.
+fn dismiss(db: &Connection, secret_hash: &str, now: i64) -> Result<()> {
+    set_secret(db, &format!("{REMOVED}{secret_hash}"), &now.to_string())
 }
 
 pub fn was_removed(db: &Connection, secret_hash: &str) -> Result<bool> {
     Ok(secret(db, &format!("{REMOVED}{secret_hash}"))?.is_some())
 }
 
-pub fn new_join_token(db: &Connection, id: i64, now: i64) -> ApiResult<(String, i64)> {
-    let token = random_token(24);
-    let expires_at = now + JOIN_VALID;
-    let changed = db.execute(
-        "UPDATE nodes SET join_hash = ?2, join_expires_at = ?3 WHERE id = ?1",
-        params![id, hash_token(&token), expires_at],
-    )?;
-    if changed == 0 {
-        return Err(not_found("server"));
+/// Ends the time of the machine that was this server before.
+pub fn retire(db: &Connection, id: i64, now: i64) -> Result<()> {
+    let hash: Option<Option<String>> = db
+        .query_row("SELECT prev_secret_hash FROM nodes WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    if let Some(hash) = hash.flatten() {
+        dismiss(db, &hash, now)?;
     }
-    Ok((token, expires_at))
+    db.execute(
+        "UPDATE nodes SET prev_secret_hash = NULL, prev_until = NULL, prev_ip = '', prev_batch = NULL,
+            prev_seen_at = NULL
+         WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// The same for all whose time is up. A machine that the domain in customers' links still leads to
+/// gets another day each time: without it nobody would reach the server.
+pub fn retire_due(db: &Connection, needed: &[i64], now: i64) -> Result<()> {
+    let ids: Vec<i64> = db
+        .prepare_cached("SELECT id FROM nodes WHERE prev_until <= ?1")?
+        .query_map([now], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in ids {
+        if needed.contains(&id) {
+            db.execute("UPDATE nodes SET prev_until = ?2 WHERE id = ?1", [id, now + 86400])?;
+        } else {
+            retire(db, id, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// The token in a server's install command. It stays the same until an admin wants another one, so
+/// the command also works on the machine that takes over some day.
+pub fn install_token(db: &Connection, id: i64, renew: bool) -> ApiResult<String> {
+    let known: Option<String> = db
+        .query_row("SELECT install_token FROM nodes WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| not_found("server"))?;
+    if let Some(token) = known.filter(|_| !renew) {
+        return Ok(token);
+    }
+    let token = random_token(24);
+    db.execute(
+        "UPDATE nodes SET install_token = ?2, join_hash = ?3, join_expires_at = NULL WHERE id = ?1",
+        params![id, token, hash_token(&token)],
+    )?;
+    Ok(token)
+}
+
+/// The server a token is for. Those from the first version of the panel work once, for a day.
+fn invited(db: &Connection, token: &str, now: i64) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT id FROM nodes WHERE join_hash = ?1 AND (join_expires_at IS NULL OR join_expires_at > ?2)",
+            params![hash_token(token), now],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// A machine on which somebody ran an install command.
+#[derive(Debug, Clone, Default)]
+pub struct Machine {
+    pub secret_hash: String,
+    /// The hash of the secret it had until now, if it was a server already.
+    pub before: Option<String>,
+    pub ip: String,
+}
+
+/// A machine that has become a server of the panel.
+#[derive(Debug, PartialEq)]
+pub struct Joined {
+    pub id: i64,
+    pub name: String,
+    /// The address of the machine whose place it took.
+    pub instead_of: Option<String>,
+}
+
+/// Makes a machine the server that a token is for. If there is one already, that goes on beside it
+/// for a while, unless it is the same.
+pub fn join(
+    db: &mut Connection,
+    token: &str,
+    machine: &Machine,
+    now: i64,
+) -> Result<Option<Joined>> {
+    let tx = db.transaction()?;
+    let Some(id) = invited(&tx, token, now)? else { return Ok(None) };
+    let (name, before, before_ip, seen_at): (String, Option<String>, String, Option<i64>) = tx
+        .query_row(
+            "SELECT name, secret_hash, detected_ip, seen_at FROM nodes WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    // The same machine may show up with another address, for example its IPv6 one. It may also have
+    // lost its secret, after its system was installed anew, but then nobody has heard from it for
+    // a while. Otherwise there are two machines behind one address.
+    let silent = seen_at.is_none_or(|at| now - at >= OFFLINE_AFTER);
+    let other = before != machine.before && (before_ip != machine.ip || !silent);
+    if let Some(before) = &before {
+        retire(&tx, id, now)?;
+        if other {
+            tx.execute(
+                "UPDATE nodes SET prev_secret_hash = secret_hash, prev_until = ?2, prev_ip = detected_ip,
+                    prev_batch = last_batch, prev_seen_at = seen_at
+                 WHERE id = ?1",
+                params![id, now + PREVIOUS_GOES_ON],
+            )?;
+        } else {
+            dismiss(&tx, before, now)?;
+        }
+    }
+    tx.execute(
+        "UPDATE nodes SET secret_hash = ?2, detected_ip = ?3, last_batch = NULL, seen_at = NULL,
+            status = NULL, join_hash = CASE WHEN join_expires_at IS NULL THEN join_hash END,
+            join_expires_at = NULL
+         WHERE id = ?1",
+        params![id, machine.secret_hash, machine.ip],
+    )?;
+    tx.commit()?;
+    Ok(Some(Joined { id, name, instead_of: before.filter(|_| other).map(|_| before_ip) }))
 }
 
 /// Safe inside a shell command, whatever the text contains.
@@ -341,32 +481,27 @@ pub fn install_command(app: &App, token: &str, bbr: bool) -> String {
 /// would only show a bare HTTP error otherwise. `local` is for the panel's own server, which
 /// talks to the panel directly.
 pub async fn install_script(app: &App, token: &str, bbr: bool, local: bool) -> Result<String> {
-    let hash = hash_token(token);
-    let ports: Option<Vec<u16>> = app
+    let given = token.to_string();
+    let ports: Option<Vec<String>> = app
         .db
         .call(move |db| {
-            let id: Option<i64> = db
-                .query_row(
-                    "SELECT id FROM nodes WHERE join_hash = ?1 AND join_expires_at > ?2",
-                    params![hash, now()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(id) = id else { return Ok(None) };
-            let mut q = db.prepare("SELECT port FROM inbounds WHERE node_id = ?1")?;
+            let Some(id) = invited(db, &given, now())? else { return Ok(None) };
+            let mut q = db.prepare(
+                "SELECT port || CASE protocol WHEN 'hysteria2' THEN '/udp' ELSE '/tcp' END
+                 FROM inbounds WHERE node_id = ?1 ORDER BY 1",
+            )?;
             Ok(Some(q.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
         })
         .await?;
     let Some(ports) = ports else {
-        return Ok("echo 'This install command has expired or was already used. \
-                   Create a new one in the panel.' >&2; exit 1\n"
+        return Ok("echo 'This install command is no longer valid. \
+                   Copy the current one from the panel.' >&2; exit 1\n"
             .into());
     };
     let sum = async |arch| match app.programs.read("linux", arch).await {
         Ok((_, sha256)) => sha256,
         Err(_) => String::new(),
     };
-    let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
     let (settings, certificate) = (app.settings(), app.certificate());
     // No certificate names 127.0.0.1, so there the key has to identify the panel.
     let trusted = certificate.as_ref().is_none_or(|c| c.trusted && !local);
@@ -391,6 +526,10 @@ mod tests {
     use super::*;
     use crate::panel::db::in_memory;
     use serde_json::json;
+
+    fn machine(secret_hash: &str, ip: &str) -> Machine {
+        Machine { secret_hash: secret_hash.into(), before: None, ip: ip.into() }
+    }
 
     #[test]
     fn hosts_are_names_or_addresses_and_nothing_else() {
@@ -419,6 +558,90 @@ mod tests {
     }
 
     #[test]
+    fn the_same_command_brings_in_the_next_machine_while_the_last_one_goes_on() {
+        let mut db = in_memory();
+        let settings = Settings::default();
+        let input = NodeInput { name: "Tokyo".into(), ..Default::default() };
+        let id = save(&db, None, &input, 0).unwrap();
+        let token = install_token(&db, id, false).unwrap();
+        assert_eq!(install_token(&db, id, false).unwrap(), token);
+        assert_eq!(join(&mut db, "wrong", &machine("x", "1.1.1.1"), 0).unwrap(), None);
+
+        let joined = |instead_of: Option<&str>| {
+            Some(Joined { id, name: "Tokyo".into(), instead_of: instead_of.map(String::from) })
+        };
+        assert_eq!(join(&mut db, &token, &machine("first", "1.1.1.1"), 0).unwrap(), joined(None));
+        assert!(get(&db, &settings, id, 0).unwrap().previous.is_none());
+        // Installed again on the same machine: the secret from before is worth nothing any more.
+        assert_eq!(join(&mut db, &token, &machine("again", "1.1.1.1"), 10).unwrap(), joined(None));
+        assert!(was_removed(&db, "first").unwrap());
+        // It may also come back with another address.
+        for (before, secret, ip) in [("again", "v6", "2001:db8::1"), ("v6", "v4", "1.1.1.1")] {
+            let known = Machine { before: Some(before.into()), ..machine(secret, ip) };
+            assert_eq!(join(&mut db, &token, &known, 15).unwrap(), joined(None));
+        }
+
+        // A new machine takes over, then yet another one.
+        let first_move = join(&mut db, &token, &machine("second", "2.2.2.2"), 20).unwrap();
+        assert_eq!(first_move, joined(Some("1.1.1.1")));
+        assert!(!was_removed(&db, "v4").unwrap());
+        assert_eq!(get(&db, &settings, id, 20).unwrap().previous.unwrap().ip, "1.1.1.1");
+        let second_move = join(&mut db, &token, &machine("third", "3.3.3.3"), 30).unwrap();
+        assert_eq!(second_move, joined(Some("2.2.2.2")));
+        assert!(was_removed(&db, "v4").unwrap() && !was_removed(&db, "second").unwrap());
+        let end = 30 + PREVIOUS_GOES_ON;
+        retire_due(&db, &[], end - 1).unwrap();
+        // The domain still leads to the old machine.
+        retire_due(&db, &[id], end).unwrap();
+        retire_due(&db, &[], end + 1).unwrap();
+        assert!(!was_removed(&db, "second").unwrap());
+        retire_due(&db, &[], end + 86400).unwrap();
+        assert!(was_removed(&db, "second").unwrap());
+        assert!(get(&db, &settings, id, 0).unwrap().previous.is_none());
+
+        // An admin can put an end to a command that got into the wrong hands.
+        let renewed = install_token(&db, id, true).unwrap();
+        assert_eq!(join(&mut db, &token, &machine("x", "4.4.4.4"), 40).unwrap(), None);
+        assert!(join(&mut db, &renewed, &machine("y", "5.5.5.5"), 40).unwrap().is_some());
+        remove(&db, id, false, 50).unwrap();
+        assert!(was_removed(&db, "third").unwrap() && was_removed(&db, "y").unwrap());
+    }
+
+    #[test]
+    fn two_machines_behind_one_address_are_told_apart() {
+        let mut db = in_memory();
+        let input = NodeInput { name: "Tokyo".into(), ..Default::default() };
+        let id = save(&db, None, &input, 0).unwrap();
+        let token = install_token(&db, id, false).unwrap();
+        join(&mut db, &token, &machine("first", "1.1.1.1"), 0).unwrap().unwrap();
+        db.execute("UPDATE nodes SET seen_at = 100", []).unwrap();
+        let moved = join(&mut db, &token, &machine("second", "1.1.1.1"), 110).unwrap().unwrap();
+        assert_eq!(moved.instead_of.as_deref(), Some("1.1.1.1"));
+        assert!(!was_removed(&db, "first").unwrap(), "customers are still there");
+
+        // One that has been silent was installed anew.
+        db.execute("UPDATE nodes SET seen_at = 120", []).unwrap();
+        let at = 120 + OFFLINE_AFTER;
+        let again = join(&mut db, &token, &machine("third", "1.1.1.1"), at).unwrap().unwrap();
+        assert_eq!(again.instead_of, None);
+        assert!(was_removed(&db, "second").unwrap());
+    }
+
+    #[test]
+    fn commands_from_the_first_version_still_work_once() {
+        let mut db = in_memory();
+        db.execute(
+            "INSERT INTO nodes (id, name, join_hash, join_expires_at, created_at) VALUES (1, 'A', ?1, 100, 0)",
+            [hash_token("old")],
+        )
+        .unwrap();
+        assert_eq!(join(&mut db, "old", &machine("a", ""), 100).unwrap(), None);
+        assert!(join(&mut db, "old", &machine("a", ""), 99).unwrap().is_some());
+        assert_eq!(join(&mut db, "old", &machine("b", ""), 99).unwrap(), None);
+        assert!(!install_token(&db, 1, false).unwrap().is_empty());
+    }
+
+    #[test]
     fn rules_can_only_use_outbounds_that_exist() {
         let input = |outbounds: &[&str], target: &str| NodeInput {
             custom_outbounds: outbounds.iter().map(|t| json!({ "tag": t })).collect(),
@@ -431,6 +654,7 @@ mod tests {
             (&["warp"][..], "wrap"),
             (&["direct"], "direct"),
             (&["x", "x"], "x"),
+            (&["exit-1"], "exit-1"),
             (&[""], "direct"),
             (&[], "api"),
         ] {

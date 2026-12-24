@@ -1,7 +1,7 @@
 //! What agents talk to.
 
 use super::{
-    App,
+    App, addresses,
     auth::{bearer, client_ip},
     desired::{self, parse_id},
     error::{ApiError, ApiResult, bad},
@@ -25,7 +25,11 @@ use axum::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 pub fn router() -> Router<Arc<App>> {
     Router::new()
@@ -42,8 +46,10 @@ pub fn router() -> Router<Arc<App>> {
 /// An enrolled node, identified by its secret.
 struct Node {
     id: i64,
-    /// The agent runs on the panel's own server.
-    local: bool,
+    /// Another machine has taken its place, but it still serves customers for a while.
+    previous: bool,
+    /// Where its agent comes from; none if that is the panel's own server.
+    ip: Option<IpAddr>,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Node
@@ -56,13 +62,17 @@ where
         let app = Arc::<App>::from_ref(state);
         let refuse = || ApiError::new(StatusCode::UNAUTHORIZED, "unknown_node", "Unknown node");
         let hash = hash_token(bearer(&parts.headers).ok_or_else(refuse)?);
-        let (id, removed): (Option<i64>, bool) = app
+        let (node, removed): (Option<(i64, bool)>, bool) = app
             .db
             .call(move |db| {
-                let id = db
-                    .query_row("SELECT id FROM nodes WHERE secret_hash = ?1", [&hash], |r| r.get(0))
+                let node = db
+                    .prepare_cached(
+                        "SELECT id, secret_hash IS NOT ?1 FROM nodes
+                         WHERE secret_hash = ?1 OR prev_secret_hash = ?1",
+                    )?
+                    .query_row([&hash], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()?;
-                Ok((id, id.is_none() && nodes::was_removed(db, &hash)?))
+                Ok((node, node.is_none() && nodes::was_removed(db, &hash)?))
             })
             .await?;
         if removed {
@@ -73,8 +83,9 @@ where
             ));
         }
         let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-        let local = peer.is_some_and(|p| client_ip(&app, p, &parts.headers).is_loopback());
-        Ok(Self { id: id.ok_or_else(refuse)?, local })
+        let ip = peer.map(|p| client_ip(&app, p, &parts.headers)).filter(|ip| !ip.is_loopback());
+        let (id, previous) = node.ok_or_else(refuse)?;
+        Ok(Self { id, previous, ip })
     }
 }
 
@@ -85,35 +96,38 @@ async fn enroll(
     Json(request): Json<EnrollRequest>,
 ) -> ApiResult<Json<EnrollReply>> {
     let ip = client_ip(&app, peer, &headers);
-    let join = hash_token(&request.token);
     let secret = random_token(32);
     let secret_hash = hash_token(&secret);
-    let detected = if ip.is_loopback() { String::new() } else { ip.to_string() };
-    let node: Option<(i64, String)> = app
-        .db
-        .call(move |db| {
-            // Using the token up and storing the secret is one statement, so two servers racing
-            // with the same token cannot both get in.
-            Ok(db
-                .query_row(
-                    "UPDATE nodes SET secret_hash = ?2, join_hash = NULL, join_expires_at = NULL,
-                        detected_ip = ?3, last_batch = NULL, seen_at = NULL
-                     WHERE join_hash = ?1 AND join_expires_at > ?4 RETURNING id, name",
-                    params![join, secret_hash, detected, now()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+    // The panel's own server goes by the panel's address, also if its agent does not come through
+    // the back door. Its links would change otherwise.
+    let own = addresses::is_beside_us(&app, ip).await;
+    let detected = if own { String::new() } else { ip.to_string() };
+    let machine = nodes::Machine { secret_hash, before: request.before, ip: detected };
+    let joined =
+        app.db.call(move |db| nodes::join(db, &request.token, &machine, now())).await?.ok_or_else(
+            || {
+                bad(
+                    "join_token",
+                    "This install command is no longer valid. Copy the current one from the panel.",
                 )
-                .optional()?)
-        })
-        .await?;
-    let (node_id, name) = node.ok_or_else(|| {
-        bad(
-            "join_token",
-            "This install command has expired or was already used. Create a new one in the panel.",
-        )
-    })?;
+            },
+        )?;
+    let nodes::Joined { id, name, instead_of } = joined;
     app.audit_as("node", ip, "node.join", format!("{name} ({})", request.hostname));
+    if let Some(before) = instead_of {
+        // Worth knowing in any case, and all the more if it was not the admin who did this.
+        let settings = app.settings();
+        let before = if before.is_empty() { settings.public_host.clone() } else { before };
+        app.notify(if settings.chinese() {
+            format!("🔁 {name} 已换到新机器 {ip}。旧机器 {before} 还会继续服务 7 天。")
+        } else {
+            format!("🔁 {name} now runs on a new machine, {ip}. The one before, {before}, goes on for 7 days.")
+        });
+    }
+    lock(&app.down).remove(&id);
     app.changed();
-    Ok(Json(EnrollReply { node_id, secret }))
+    addresses::check_soon(&app);
+    Ok(Json(EnrollReply { node_id: id, secret }))
 }
 
 async fn report(
@@ -130,14 +144,27 @@ async fn report(
         .db
         .call(move |db| {
             let depleted = match batch {
-                Some(batch) => traffic::ingest(db, &settings, node.id, &batch, at)?,
+                Some(batch) => traffic::ingest(db, &settings, node.id, node.previous, &batch, at)?,
                 None => vec![],
             };
-            let name: String = db.query_row(
-                "UPDATE nodes SET seen_at = ?2, status = ?3 WHERE id = ?1 RETURNING name",
-                params![node.id, at, status],
-                |r| r.get(0),
-            )?;
+            let name: String = if node.previous {
+                // Of one that used to sit next to the panel no address is known. It shows once the
+                // panel has moved away from there.
+                let ip = node.ip.map(|ip| ip.to_string()).unwrap_or_default();
+                db.query_row(
+                    "UPDATE nodes SET prev_seen_at = ?2,
+                        prev_ip = CASE prev_ip WHEN '' THEN ?3 ELSE prev_ip END
+                     WHERE id = ?1 RETURNING name",
+                    params![node.id, at, ip],
+                    |r| r.get(0),
+                )?
+            } else {
+                db.query_row(
+                    "UPDATE nodes SET seen_at = ?2, status = ?3 WHERE id = ?1 RETURNING name",
+                    params![node.id, at, status],
+                    |r| r.get(0),
+                )?
+            };
             Ok((node.id, name, depleted))
         })
         .await?;
@@ -156,6 +183,9 @@ async fn report(
         }
     }
     app.enforce_device_limits(at).await?;
+    if node.previous {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if let Some(since) = lock(&app.down).remove(&id) {
         let text = app.settings().t("is back online. Minutes away:", "已恢复在线，离线分钟数：");
         app.notify(format!("🟢 {name} {text} {}", (at - since) / 60 + 1));
@@ -167,6 +197,9 @@ async fn report(
 struct WatchQuery {
     #[serde(default)]
     rev: String,
+    /// What the agent understands. The first ones do not tell.
+    #[serde(default, rename = "v")]
+    level: u32,
 }
 
 /// Answers as soon as the node has something to do or the panel moves, else after a while.
@@ -177,8 +210,12 @@ async fn watch(
 ) -> ApiResult<Json<WatchReply>> {
     let mut changes = app.changes.subscribe();
     let wake = app.live.wake(node.id);
+    if !node.previous {
+        app.live.set_level(node.id, query.level);
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(WATCH_HOLD_SECS);
     let mut told = None;
+    let local = node.ip.is_none();
     loop {
         changes.borrow_and_update();
         // Listen before looking, so that a command queued in between is not missed.
@@ -186,12 +223,13 @@ async fn watch(
         command.as_mut().enable();
         let settings = app.settings();
         let panel = PanelAddress {
-            url: if node.local { settings.local_agent_url() } else { settings.agent_url() },
+            url: if local { settings.local_agent_url() } else { settings.agent_url() },
             pins: app.pins(),
+            from_outside: local.then(|| settings.agent_url()),
         };
-        let state = app.desired_state(node.id).await?;
+        let state = app.desired_state(node.id, query.level).await?;
         let rev = desired::revision(&state)?;
-        let commands = app.live.take_commands(node.id);
+        let commands = if node.previous { vec![] } else { app.live.take_commands(node.id) };
         let state = (rev != query.rev).then_some(state);
         let moved = told.replace(panel.clone()).is_some_and(|before| before != panel);
         let late = tokio::time::Instant::now() >= deadline;
@@ -220,7 +258,9 @@ async fn result(
     Path(id): Path<String>,
     Json(result): Json<CommandResult>,
 ) -> StatusCode {
-    app.live.answer(node.id, &id, result);
+    if !node.previous {
+        app.live.answer(node.id, &id, result);
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -270,7 +310,7 @@ async fn install_script(
     Path(token): Path<String>,
     Query(options): Query<InstallOptions>,
 ) -> ApiResult<Response> {
-    let local = client_ip(&app, peer, &headers).is_loopback();
+    let local = addresses::is_ours(client_ip(&app, peer, &headers));
     let script = nodes::install_script(&app, &token, options.bbr != 0, local).await?;
     Ok(([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], script).into_response())
 }

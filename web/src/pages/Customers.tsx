@@ -4,7 +4,8 @@ import { App, Button, Empty, Grid, Input, Modal, Select, Space, Table, type Tabl
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { useMe } from '../App'
-import { type Customer, type Status, api, query } from '../api'
+import { type ListedCustomer as Customer, type Status, api, query } from '../api'
+import { AddressesModal } from '../components/Addresses'
 import {
   Ago,
   Amount,
@@ -21,6 +22,7 @@ import {
 } from '../components/ui'
 import { GB } from '../format'
 import { t } from '../i18n'
+import { GiveExits } from './AddExits'
 import { CustomerDrawer } from './CustomerDetail'
 import { CustomerForm } from './CustomerForm'
 import { RenewModal } from './Renew'
@@ -89,6 +91,7 @@ export function Customers() {
   // On a phone everything about a customer stands below the name.
   const phone = Grid.useBreakpoint().md === false
   const [creating, setCreating] = useState(false)
+  const [handingOut, setHandingOut] = useState<number[]>()
   const [selected, setSelected] = useState<Customer[]>([])
   const open = Number(get('open')) || null
   const groups = list.data?.groups ?? []
@@ -122,6 +125,11 @@ export function Customers() {
                 </span>
               </div>
               <Usage customer={c} />
+            </div>
+          )}
+          {c.exits.length > 0 && (
+            <div className="soft small cut" title={c.exits.join('\n')} style={{ paddingLeft: 16 }}>
+              {c.exits.join(', ')}
             </div>
           )}
           {c.note && (
@@ -186,7 +194,7 @@ export function Customers() {
         <Input
           allowClear
           prefix={<SearchOutlined className="soft" />}
-          placeholder={t('Name, contact, note or UUID')}
+          placeholder={t('Name, contact, note, UUID or exit IP')}
           aria-label={t('Search')}
           value={search}
           onChange={(event) => setSearch(event.target.value)}
@@ -225,7 +233,18 @@ export function Customers() {
           />
         )}
       </div>
-      {selected.length > 0 && <Bulk customers={selected} groups={groups} onDone={() => setSelected([])} />}
+      {selected.length > 0 && (
+        <Bulk
+          customers={selected}
+          total={list.data?.total ?? 0}
+          onAll={async () => {
+            const { items } = await api.get<List>(`customers${query({ ...filter, size: list.data?.total })}`)
+            setSelected(items)
+          }}
+          groups={groups}
+          onDone={() => setSelected([])}
+        />
+      )}
       {list.data ? (
         <div className="panel flush">
           <Table<Customer>
@@ -237,7 +256,11 @@ export function Customers() {
             rowSelection={{
               selectedRowKeys: selected.map((c) => c.id),
               preserveSelectedRowKeys: true,
-              onChange: (_, rows) => setSelected(rows.filter(Boolean)),
+              onChange: (ids, rows) => {
+                // The table only knows those that it has shown.
+                const known = new Map([...selected, ...rows.filter(Boolean)].map((c) => [c.id, c]))
+                setSelected(ids.flatMap((id) => known.get(Number(id)) ?? []))
+              },
             }}
             locale={{
               emptyText: (
@@ -277,22 +300,34 @@ export function Customers() {
       ) : (
         <Waiting error={list.error} retry={list.refetch} />
       )}
-      <CustomerForm
-        open={creating}
-        groups={groups}
-        onClose={() => setCreating(false)}
-        onCreated={(ids) => ids.length === 1 && change({ open: ids[0] })}
-      />
+      {creating && (
+        <CustomerForm
+          groups={groups}
+          onClose={() => setCreating(false)}
+          onCreated={(ids) => (ids.length === 1 ? change({ open: ids[0] }) : setHandingOut(ids))}
+        />
+      )}
+      {handingOut && <AddressesModal ids={handingOut} onClose={() => setHandingOut(undefined)} />}
       <CustomerDrawer id={open} groups={groups} onClose={() => change({ open: null })} />
     </Page>
   )
 }
 
 /** What can be done with several customers at once. */
-function Bulk({ customers, groups, onDone }: { customers: Customer[]; groups: string[]; onDone: () => void }) {
+function Bulk(props: {
+  customers: Customer[]
+  /** How many the filters let through, on all pages. */
+  total: number
+  onAll: () => Promise<void>
+  groups: string[]
+  onDone: () => void
+}) {
+  const { customers, total, groups, onDone } = props
   const { modal } = App.useApp()
   const action = useAction()
   const [renewing, setRenewing] = useState(false)
+  const [handingOut, setHandingOut] = useState(false)
+  const [giving, setGiving] = useState(false)
   const [asking, setAsking] = useState<'quota' | 'group'>()
   const [amount, setAmount] = useState<number | null>(10)
   const [group, setGroup] = useState('')
@@ -308,8 +343,19 @@ function Bulk({ customers, groups, onDone }: { customers: Customer[]; groups: st
     <div className="panel" style={{ padding: '10px 16px', marginBottom: 14 }}>
       <Space wrap>
         <b>{t('{n} selected', { n: customers.length })}</b>
+        {customers.length < total && (
+          <Button size="small" type="link" onClick={() => action.run(props.onAll)}>
+            {t('Select all {n}', { n: total })}
+          </Button>
+        )}
+        <Button size="small" onClick={() => setHandingOut(true)}>
+          {t('Links and QR codes')}
+        </Button>
         <Button size="small" onClick={() => setRenewing(true)}>
           {t('Renew')}
+        </Button>
+        <Button size="small" onClick={() => setGiving(true)}>
+          {t('Give exit IPs …')}
         </Button>
         <Button size="small" onClick={() => setAsking('quota')}>
           {t('Add traffic')}
@@ -349,6 +395,16 @@ function Bulk({ customers, groups, onDone }: { customers: Customer[]; groups: st
           {t('Clear the selection')}
         </Button>
       </Space>
+      {handingOut && <AddressesModal ids={customers.map((c) => c.id)} onClose={() => setHandingOut(false)} />}
+      {giving && (
+        <GiveExits
+          customers={customers}
+          onClose={(done) => {
+            setGiving(false)
+            if (done) onDone()
+          }}
+        />
+      )}
       {renewing && (
         <RenewModal
           customers={customers}

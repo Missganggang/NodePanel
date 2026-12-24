@@ -63,6 +63,7 @@ main() {
     mv -f "$app/nodepanel.new" "$app/nodepanel"
 
     [ "$bbr" = true ] && enable_bbr
+    case "$ports" in */udp*) allow_large_buffers ;; esac
     open_ports
     write_service
 
@@ -128,13 +129,26 @@ enable_bbr() {
     fi
 }
 
+# Hysteria2 is slow on fast lines without room for the packets that arrive while it is busy.
+allow_large_buffers() {
+    wanted=7500000
+    for direction in rmem wmem; do
+        now=$(cat "/proc/sys/net/core/${direction}_max" 2>/dev/null || echo "$wanted")
+        [ "$now" -ge "$wanted" ] || echo "net.core.${direction}_max = $wanted"
+    done >"$work/buffers"
+    [ -s "$work/buffers" ] || return 0
+    cp "$work/buffers" /etc/sysctl.d/90-nodepanel-udp.conf
+    sysctl -q -p /etc/sysctl.d/90-nodepanel-udp.conf >/dev/null 2>&1 || true
+}
+
+# Each port comes with its protocol, such as 443/udp.
 open_ports() {
     for port in $ports; do
         if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-            ufw allow "$port/tcp" >/dev/null && say "Opened port $port in ufw"
+            ufw allow "$port" >/dev/null && say "Opened port $port in ufw"
         elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-            firewall-cmd --quiet --permanent --add-port="$port/tcp" &&
-                firewall-cmd --quiet --add-port="$port/tcp" && say "Opened port $port in firewalld"
+            firewall-cmd --quiet --permanent --add-port="$port" &&
+                firewall-cmd --quiet --add-port="$port" && say "Opened port $port in firewalld"
         fi
     done
 }

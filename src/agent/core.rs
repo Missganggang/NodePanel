@@ -1,20 +1,24 @@
 //! Runs Xray and keeps it equal to the desired state.
 //!
-//! Adding or removing customers, listeners and routing rules goes through Xray's API while it
-//! runs, so nobody else's connection drops. Xray restarts only for what its API cannot change:
-//! its own version, the list of outbounds and whether connections are logged. If it does not
-//! start after such a change, the last setup that worked comes back.
+//! Adding or removing customers, listeners, exits and routing rules goes through Xray's API while
+//! it runs, so nobody else's connection drops. Xray restarts only for what its API cannot change:
+//! its own version, whether connections are logged, and the outbounds of an admin, whose order can
+//! matter. If it does not start after such a change, the last setup that worked comes back.
 
 use super::{install::Installer, ports::Ports};
 use crate::{
     shared::{
-        DesiredState, InboundError, InboundSpec, Installing, OnlineUser, RoutingSpec, Traffic,
-        XrayState, XrayStatus, customer_in_log,
+        DesiredState, ExitSpec, InboundError, InboundSpec, Installing, LineSpec, OnlineUser,
+        RoutingSpec, Traffic, UserSpec, XrayState, XrayStatus, customer_in_log,
     },
     xray::{
         api::{ApiAddr, XrayApi},
-        config::{self, BlockStyle},
-        pb::xray::{common::serial::TypedMessage, core::Config as CoreConfig},
+        config::{self, BlockStyle, Style},
+        exits::{self, Sessions},
+        pb::xray::{
+            common::serial::TypedMessage,
+            core::{Config as CoreConfig, InboundHandlerConfig, OutboundHandlerConfig},
+        },
         release,
     },
 };
@@ -23,7 +27,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ffi::OsStr,
     io::Write,
     path::{Path, PathBuf},
@@ -46,10 +50,11 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 const PORT_RETRY: Duration = Duration::from_secs(2);
 /// How often a listener is tried again that did not open for another reason.
 const LISTENER_RETRY: Duration = Duration::from_secs(15);
-/// Before this version Xray cannot offer its API on a socket file.
+/// Before this version Xray cannot offer its API on a socket file. Such a version may still be at
+/// work until the one the panel wants is there.
 #[cfg(unix)]
 const SOCKET_FILE_SINCE: &str = "26.5.3";
-/// Before this version the open connections of a removed customer went on.
+/// Before this version the open connections of a removed customer or exit went on.
 const CUTS_OFF_SINCE: &str = "26.12.22";
 /// Before this version Xray counted what the kernel copies for it only when a connection ended, so
 /// a long HTTPS download went past every quota.
@@ -81,15 +86,20 @@ struct Live {
     started: Option<Instant>,
     /// Last value seen for each counter.
     seen: HashMap<String, u64>,
+    /// Customers who are cut off although Xray still knows them. Whatever their apps try counts
+    /// for nothing.
+    gone: HashSet<String>,
     /// Traffic counted but not yet handed out.
     users: HashMap<String, (u64, u64)>,
     inbounds: HashMap<String, (u64, u64)>,
+    exits: HashMap<String, (u64, u64)>,
 }
 
 #[derive(Default, Clone)]
 pub struct Collected {
     pub users: Vec<Traffic>,
     pub inbounds: Vec<Traffic>,
+    pub exits: Vec<Traffic>,
 }
 
 impl CoreView {
@@ -135,15 +145,24 @@ impl CoreView {
         let drain = |map: &mut HashMap<String, (u64, u64)>| {
             map.drain().map(|(key, (up, down))| Traffic { key, up, down }).collect()
         };
-        Collected { users: drain(&mut live.users), inbounds: drain(&mut live.inbounds) }
+        Collected {
+            users: drain(&mut live.users),
+            inbounds: drain(&mut live.inbounds),
+            exits: drain(&mut live.exits),
+        }
     }
 
     pub async fn online(&self) -> Vec<OnlineUser> {
-        let api = self.live.lock().await.api.clone();
-        match api {
+        let (api, gone) = {
+            let live = self.live.lock().await;
+            (live.api.clone(), live.gone.clone())
+        };
+        let mut online = match api {
             Some(api) => api.online().await.unwrap_or_default(),
             None => vec![],
-        }
+        };
+        online.retain(|user| !gone.contains(&user.key));
+        online
     }
 
     fn set(&self, change: impl FnOnce(&mut XrayStatus)) {
@@ -157,6 +176,11 @@ impl CoreView {
 }
 
 impl Live {
+    /// Whether a customer has used this process at all.
+    fn has_been_seen(&self, key: &str) -> bool {
+        self.seen.contains_key(&format!("user>>>{key}>>>traffic>>>uplink"))
+    }
+
     async fn read_counters(&mut self) {
         let Some(api) = &self.api else { return };
         let counters = match api.counters().await {
@@ -173,9 +197,11 @@ impl Live {
             // <kind>>>>u12>>>traffic>>>uplink
             let parts: Vec<&str> = name.split(">>>").collect();
             let [kind, key, "traffic", direction] = parts[..] else { continue };
-            let map = match kind {
-                "user" => &mut self.users,
-                "inbound" => &mut self.inbounds,
+            let (map, key) = match (kind, exits::number(key)) {
+                ("user", _) if self.gone.contains(key) => continue,
+                ("user", _) => (&mut self.users, key),
+                ("inbound", _) => (&mut self.inbounds, key),
+                ("outbound", Some(number)) => (&mut self.exits, number),
                 _ => continue,
             };
             let entry = map.entry(key.to_string()).or_default();
@@ -188,7 +214,8 @@ impl Live {
     }
 }
 
-/// The part of a state that can keep Xray from starting. The rest is customers and listeners.
+/// The part of a state that can keep Xray from starting. The rest is customers, listeners and
+/// exits.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Setup {
     xray_version: String,
@@ -209,11 +236,10 @@ impl Setup {
         }
     }
 
-    /// The customers and listeners of another state on this setup.
+    /// All the rest of another state on this setup.
     fn with(&self, state: &DesiredState) -> DesiredState {
         DesiredState {
             xray_version: self.xray_version.clone(),
-            inbounds: state.inbounds.clone(),
             routing: RoutingSpec {
                 block_private: self.block_private,
                 custom_outbounds: self.custom_outbounds.clone(),
@@ -221,6 +247,7 @@ impl Setup {
                 ..state.routing.clone()
             },
             log_connections: self.log_connections,
+            ..state.clone()
         }
     }
 
@@ -234,8 +261,8 @@ impl Setup {
 #[derive(Clone)]
 struct Program {
     binary: PathBuf,
-    block: BlockStyle,
     api: ApiAddr,
+    style: Style,
 }
 
 /// The process as it is right now.
@@ -244,6 +271,21 @@ struct Running {
     program: Program,
     inbounds: BTreeMap<String, InboundSpec>,
     routing: RoutingSpec,
+    exits: Vec<ExitSpec>,
+    lines: Vec<LineSpec>,
+    /// The outbounds that come and go.
+    ways: BTreeSet<String>,
+    /// Customers who are not served over Hysteria2 any more, but whose apps are still signed in.
+    shut_out: BTreeMap<String, SignedIn>,
+    /// Those who came over Hysteria2 and may have used outbounds that are not their own.
+    elsewhere: BTreeSet<String>,
+}
+
+/// What Xray still knows about a customer who is cut off.
+#[derive(Clone)]
+struct SignedIn {
+    uuid: String,
+    listeners: BTreeSet<String>,
 }
 
 /// A version being fetched beside everything else, for as long as that takes.
@@ -370,10 +412,7 @@ impl Core {
                 self.failures = 0;
                 if !errors.is_empty() {
                     let waits_for_port = |e: &InboundError| {
-                        desired
-                            .inbounds
-                            .iter()
-                            .any(|i| i.tag == e.tag && self.ports.is_taken(i.port))
+                        desired.inbounds.iter().any(|i| i.tag == e.tag && self.ports.is_taken(i))
                     };
                     let pause =
                         if errors.iter().all(waits_for_port) { PORT_RETRY } else { LISTENER_RETRY };
@@ -491,44 +530,63 @@ impl Core {
         }
         // A socket file is out of everyone else's reach, but not every version can use one.
         let api = match &self.api_addr {
-            ApiAddr::Tcp(_) => self.api_addr.clone(),
             #[cfg(unix)]
             ApiAddr::Unix(_) if release::is_older(version, SOCKET_FILE_SINCE) => {
                 ApiAddr::on_free_port()?
             }
-            #[cfg(unix)]
-            ApiAddr::Unix(_) => self.api_addr.clone(),
+            usual => usual.clone(),
         };
-        let mut program =
-            Program { binary: self.installer.binary(version), block: BlockStyle::Blackhole, api };
+        let style = Style {
+            block: BlockStyle::Blackhole,
+            ends_with_outbound: !release::is_older(version, CUTS_OFF_SINCE),
+        };
+        let mut program = Program { binary: self.installer.binary(version), api, style };
         let empty = DesiredState::default();
         if let Err(first) = self.encode(&program, &empty).await {
-            program.block = BlockStyle::Firewall;
+            program.style.block = BlockStyle::Firewall;
             self.encode(&program, &empty).await.map_err(|_| first)?;
         }
         Ok(program)
     }
 
-    /// Changes customers, listeners and rules of the running Xray. Answers `None` if that takes a
-    /// restart after all.
+    /// Changes customers, listeners, exits and rules of the running Xray. Answers `None` if that
+    /// takes a restart after all.
     async fn update_live(&mut self, desired: &DesiredState) -> Result<Option<Vec<InboundError>>> {
         let api = self.view.live.lock().await.api.clone().context("Xray is not running")?;
         let r = self.running.as_mut().context("Xray is not running")?;
         let wanted: BTreeMap<&str, &InboundSpec> =
             desired.inbounds.iter().map(|i| (i.tag.as_str(), i)).collect();
+        let moved = exits::moved((&r.exits, &r.lines), (&desired.exits, &desired.lines));
         if release::is_older(&r.setup.xray_version, CUTS_OFF_SINCE) {
-            let stays = |tag: &str, user| wanted.get(tag).is_some_and(|i| i.users.contains(user));
-            let leaving: HashSet<&str> = r
+            let stays = |tag: &str, user: &UserSpec| {
+                !moved.contains(&user.key)
+                    && wanted.get(tag).is_some_and(|i| i.users.contains(user))
+            };
+            let leaving: Vec<(&InboundSpec, &str)> = r
                 .inbounds
                 .iter()
-                .flat_map(|(tag, i)| i.users.iter().filter(move |u| !stays(tag, u)))
-                .map(|u| u.key.as_str())
+                .flat_map(|(tag, i)| {
+                    i.users.iter().filter(move |u| !stays(tag, u)).map(move |u| (i, &*u.key))
+                })
                 .collect();
-            if !leaving.is_empty() && api.online().await?.iter().any(|o| leaving.contains(&*o.key))
-            {
-                return Ok(None);
+            if !leaving.is_empty() {
+                let online: HashSet<String> =
+                    api.online().await?.into_iter().map(|o| o.key).collect();
+                let live = self.view.live.lock().await;
+                // Over Hysteria2 a session outlives its connections, and lets in new ones.
+                let session = |i: &InboundSpec, key| i.is_udp() && live.has_been_seen(key);
+                if leaving.iter().any(|(i, key)| online.contains(*key) || session(i, key)) {
+                    return Ok(None);
+                }
             }
         }
+        // Over Hysteria2 a session does not get over the removal of its customer, not even if they
+        // are back at once: the app would have to connect anew. Connections end with the outbound
+        // there, which nobody else uses. Only those that an admin's rules may have sent through
+        // another one leave no choice.
+        let moved_sessions: HashSet<String> =
+            moved.iter().filter(|key| r.elsewhere.contains(*key)).cloned().collect();
+        let forced = |i: &InboundSpec| if i.is_udp() { &moved_sessions } else { &moved };
 
         let stale: Vec<String> = r
             .inbounds
@@ -539,49 +597,103 @@ impl Core {
         for tag in stale {
             api.remove_inbound(&tag).await?;
             r.inbounds.remove(&tag);
+            r.shut_out.values_mut().for_each(|s| _ = s.listeners.remove(&tag));
         }
 
-        for (tag, have) in &mut r.inbounds {
-            let want = wanted[tag.as_str()];
-            let old: HashMap<&str, &str> =
-                have.users.iter().map(|u| (u.key.as_str(), u.uuid.as_str())).collect();
-            let new: HashMap<&str, &str> =
-                want.users.iter().map(|u| (u.key.as_str(), u.uuid.as_str())).collect();
-            for (key, uuid) in &old {
-                if new.get(key) != Some(uuid) {
-                    api.remove_user(tag, key).await?;
-                }
+        // Customers of all listeners, and those who are served over Hysteria2.
+        let [customers, served] = [false, true].map(|only_udp| -> HashSet<&str> {
+            let listeners = wanted.values().filter(|i| i.is_udp() || !only_udp);
+            listeners.flat_map(|i| &i.users).map(|u| &*u.key).collect()
+        });
+        // Whoever is back goes on with the session they have.
+        let back = r.shut_out.iter().filter(|(key, _)| served.contains(&***key));
+        for (key, SignedIn { uuid, listeners }) in back {
+            for i in r.inbounds.values_mut().filter(|i| listeners.contains(&i.tag)) {
+                i.users.push(UserSpec { key: key.clone(), uuid: uuid.clone() });
             }
-            for user in &want.users {
-                if old.get(user.key.as_str()) != Some(&user.uuid.as_str()) {
-                    api.add_user(tag, user, &want.flow).await?;
-                }
-            }
-            have.users = want.users.clone();
         }
+        r.shut_out.retain(|key, s| !served.contains(&**key) && !s.listeners.is_empty());
+        // Whoever is cut off keeps theirs, if all of their connections end with their outbounds.
+        if r.program.style.ends_with_outbound {
+            for i in r.inbounds.values().filter(|i| i.is_udp()) {
+                let goes =
+                    |u: &&UserSpec| !served.contains(&*u.key) && !r.elsewhere.contains(&u.key);
+                for user in i.users.iter().filter(goes) {
+                    let signed_in = r.shut_out.entry(user.key.clone()).or_insert_with(|| {
+                        SignedIn { uuid: user.uuid.clone(), listeners: BTreeSet::new() }
+                    });
+                    signed_in.listeners.insert(i.tag.clone());
+                }
+            }
+        }
+        let mut desired = desired.clone();
+        desired.routing.shut_out = r.shut_out.keys().cloned().collect();
+        let desired = &desired;
 
         let mut missing: Vec<&InboundSpec> =
             desired.inbounds.iter().filter(|i| !r.inbounds.contains_key(&i.tag)).collect();
         let mut errors = vec![];
-        missing.retain(|spec| match self.ports.problem(&spec.listen, spec.port) {
+        missing.retain(|spec| match self.ports.problem(spec) {
             Some(error) => {
                 errors.push(InboundError { tag: spec.tag.clone(), error });
                 false
             }
             None => true,
         });
-        let rules_changed = r.routing != desired.routing;
-        if missing.is_empty() && !rules_changed {
-            return Ok(Some(errors));
-        }
-        let program = r.program.clone();
-        let (mut encoded, refused) = self.encode_usable(&program, desired).await?;
-        for error in refused {
-            if !errors.iter().any(|e| e.tag == error.tag) {
-                errors.push(error);
+        let rules_changed =
+            (&r.routing, &r.exits, &r.lines) != (&desired.routing, &desired.exits, &desired.lines);
+        // Over Hysteria2 each customer needs outbounds of their own.
+        let ways_changed = r.program.style.ends_with_outbound
+            && r.inbounds.values().filter(|i| i.is_udp()).any(|have| {
+                let keys = |i: &InboundSpec| -> BTreeSet<String> {
+                    i.users.iter().map(|u| u.key.clone()).collect()
+                };
+                keys(have) != keys(wanted[have.tag.as_str()])
+            });
+        let mut encoded = Encoded::default();
+        let anew = rules_changed || ways_changed || !missing.is_empty();
+        if anew {
+            let program = r.program.clone();
+            let refused;
+            (encoded, refused) = self.encode_usable(&program, desired).await?;
+            for error in refused {
+                if !errors.iter().any(|e| e.tag == error.tag) {
+                    errors.push(error);
+                }
             }
         }
         let r = self.running.as_mut().context("Xray is not running")?;
+
+        // At no moment may a customer get in while it is not settled where they leave: whoever
+        // goes is gone before the rules change, and whoever comes finds the new ones.
+        let before = r.ways.clone();
+        if anew {
+            r.ways = passing(encoded.outbounds.keys());
+        }
+        for tag in r.ways.difference(&before) {
+            let outbound = encoded.outbounds.remove(tag).context("Xray left out an outbound")?;
+            api.add_outbound(outbound).await?;
+        }
+        for (tag, have) in &r.inbounds {
+            for user in differing(&have.users, &wanted[tag.as_str()].users, forced(have)) {
+                if !(have.is_udp() && r.shut_out.contains_key(&user.key)) {
+                    api.remove_user(tag, &user.key).await?;
+                }
+            }
+        }
+        if let Some(router) = encoded.router {
+            api.replace_rules(router).await?;
+            r.routing = desired.routing.clone();
+            r.exits = desired.exits.clone();
+            r.lines = desired.lines.clone();
+        }
+        for (tag, have) in &mut r.inbounds {
+            let want = wanted[tag.as_str()];
+            for user in differing(&want.users, &have.users, forced(want)) {
+                api.add_user(tag, user, &want.protocol).await?;
+            }
+            have.users = want.users.clone();
+        }
         for spec in missing {
             let Some(listener) = encoded.inbounds.remove(&spec.tag) else { continue };
             match api.add_inbound(listener).await {
@@ -593,9 +705,18 @@ impl Core {
                 }
             }
         }
-        if rules_changed {
-            api.replace_rules(encoded.router).await?;
-            r.routing = desired.routing.clone();
+        for tag in before.difference(&r.ways) {
+            api.remove_outbound(tag).await?;
+        }
+        r.elsewhere.retain(|key| served.contains(&**key));
+        r.elsewhere.extend(elsewhere(desired));
+        let gone = r.shut_out.keys().filter(|key| !customers.contains(&***key));
+        let gone: HashSet<String> = gone.cloned().collect();
+        let mut live = self.view.live.lock().await;
+        if live.gone != gone {
+            // What they used until now still counts.
+            live.read_counters().await;
+            live.gone = gone;
         }
         Ok(Some(errors))
     }
@@ -614,13 +735,16 @@ impl Core {
         self.stop().await;
         // One taken port must not keep every other listener down.
         for spec in std::mem::take(&mut usable.inbounds) {
-            match self.ports.problem(&spec.listen, spec.port) {
+            match self.ports.problem(&spec) {
                 Some(error) => errors.push(InboundError { tag: spec.tag.clone(), error }),
                 None => usable.inbounds.push(spec),
             }
         }
         let config = self.dir.join("config.json");
-        write_private(&config, &config::build(&usable, &program.api, program.block))?;
+        let text = config::build(&usable, &program.api, program.style);
+        write_private(&config, &text)?;
+        let outbounds = text["outbounds"].as_array().into_iter().flatten();
+        let ways = passing(outbounds.filter_map(|o| o["tag"].as_str()));
         #[cfg(unix)]
         if let ApiAddr::Unix(path) = &program.api {
             let _ = std::fs::remove_file(path);
@@ -673,13 +797,19 @@ impl Core {
             live.api = Some(api);
             live.started = Some(Instant::now());
             live.seen.clear();
+            live.gone.clear();
         }
         self.child = Some(child);
         self.running = Some(Running {
             setup: setup.clone(),
             program,
+            ways,
+            shut_out: BTreeMap::new(),
+            elsewhere: elsewhere(&usable),
             inbounds: usable.inbounds.into_iter().map(|i| (i.tag.clone(), i)).collect(),
-            routing: desired.routing.clone(),
+            routing: usable.routing,
+            exits: usable.exits,
+            lines: usable.lines,
         });
         self.view.set(|s| s.version = desired.xray_version.clone());
         Ok(errors)
@@ -705,6 +835,7 @@ impl Core {
             live.api = None;
             live.started = None;
             live.seen.clear();
+            live.gone.clear();
         }
         self.view.set(|s| {
             s.state = XrayState::Stopped;
@@ -726,7 +857,7 @@ impl Core {
     async fn encode(&self, program: &Program, state: &DesiredState) -> Result<Encoded> {
         let json = self.dir.join("next.json");
         let pb = self.dir.join("next.pb");
-        write_private(&json, &config::build(state, &program.api, program.block))?;
+        write_private(&json, &config::build(state, &program.api, program.style))?;
         let args = ["convert", "pb", "-outpbfile"].map(OsStr::new);
         let result =
             ask(&program.binary, &[&args[..], &[pb.as_os_str(), json.as_os_str()]].concat()).await;
@@ -735,13 +866,11 @@ impl Core {
         let _ = std::fs::remove_file(&pb);
         let core =
             CoreConfig::decode(bytes?.as_slice()).context("decoding Xray's configuration")?;
+        let router = core.app.into_iter().find(|a| a.r#type == "xray.app.router.Config");
         Ok(Encoded {
             inbounds: core.inbound.into_iter().map(|i| (i.tag.clone(), i)).collect(),
-            router: core
-                .app
-                .into_iter()
-                .find(|a| a.r#type == "xray.app.router.Config")
-                .context("no routing section in Xray's configuration")?,
+            outbounds: core.outbound.into_iter().map(|o| (o.tag.clone(), o)).collect(),
+            router: Some(router.context("no routing section in Xray's configuration")?),
         })
     }
 
@@ -751,7 +880,7 @@ impl Core {
     /// [`encode`]: Self::encode
     async fn rehearse(&self, program: &Program, state: &DesiredState) -> Result<()> {
         let json = self.dir.join("next.json");
-        write_private(&json, &config::build(state, &program.api, program.block))?;
+        write_private(&json, &config::build(state, &program.api, program.style))?;
         let args = ["run", "-test", "-c"].map(OsStr::new);
         let result = ask(&program.binary, &[&args[..], &[json.as_os_str()]].concat()).await;
         let _ = std::fs::remove_file(&json);
@@ -789,9 +918,33 @@ impl Core {
     }
 }
 
+#[derive(Default)]
 struct Encoded {
-    inbounds: HashMap<String, crate::xray::pb::xray::core::InboundHandlerConfig>,
-    router: TypedMessage,
+    inbounds: HashMap<String, InboundHandlerConfig>,
+    outbounds: HashMap<String, OutboundHandlerConfig>,
+    router: Option<TypedMessage>,
+}
+
+/// The outbounds that may come and go while Xray runs.
+fn passing<T: AsRef<str>>(names: impl Iterator<Item = T>) -> BTreeSet<String> {
+    names.filter(|n| n.as_ref().starts_with(exits::PREFIX)).map(|n| n.as_ref().into()).collect()
+}
+
+/// Customers over Hysteria2 whom the admin's rules may send through outbounds that others use too.
+fn elsewhere(state: &DesiredState) -> BTreeSet<String> {
+    let sessions = Sessions::of(state);
+    sessions.elsewhere(&state.lines, &state.routing).into_iter().map(Into::into).collect()
+}
+
+/// The customers in a list who are not in the other one, or have to reconnect.
+fn differing<'a>(
+    list: &'a [UserSpec],
+    other: &[UserSpec],
+    moved: &HashSet<String>,
+) -> Vec<&'a UserSpec> {
+    let other: HashMap<&str, &str> = other.iter().map(|u| (&*u.key, &*u.uuid)).collect();
+    let same = |u: &UserSpec| other.get(&*u.key).is_some_and(|uuid| *uuid == u.uuid);
+    list.iter().filter(|u| !same(u) || moved.contains(&u.key)).collect()
 }
 
 /// Runs Xray for a question about a configuration. What it dislikes becomes the error.
